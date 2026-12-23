@@ -1,0 +1,305 @@
+"""Application service and durable run audit, independent of HTTP."""
+
+import asyncio
+from datetime import UTC, datetime
+from uuid import UUID
+
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
+from tmk_core.inference import Message as CoreMessage
+from tmk_core.inference import ToolCall, ToolResult, Usage
+from tmk_core.runtime import Agent, RunError
+from tmk_core.tools import ToolContext
+
+from tmk_api.db import LOCAL_USER_ID
+from tmk_api.models import (
+    AgentRun,
+    AppSetting,
+    Conversation,
+    Message,
+    ModelUsage,
+    Note,
+    ToolExecution,
+)
+
+LOCAL_PERMISSIONS = frozenset({"time.read", "math.read", "notes.read"})
+
+
+class MissingConversation(Exception):
+    pass
+
+
+class ConversationBusy(Exception):
+    pass
+
+
+class Service:
+    def __init__(self, sessions, agent: Agent):
+        self.sessions = sessions
+        self.agent = agent
+        self.owner = LOCAL_USER_ID
+
+    async def initialize(self):
+        async with self.sessions.begin() as session:
+            # Single API process in M1. A restart interrupts prior unfinished runs.
+            now = datetime.now(UTC)
+            await session.execute(
+                update(ToolExecution)
+                .where(ToolExecution.status == "running", ToolExecution.owner_id == self.owner)
+                .values(status="interrupted", finished_at=now)
+            )
+            await session.execute(
+                update(AgentRun)
+                .where(AgentRun.status == "running", AgentRun.owner_id == self.owner)
+                .values(
+                    status="interrupted",
+                    finished_at=now,
+                    error_code="interrupted",
+                    error_message="Execution was interrupted by an application restart.",
+                )
+            )
+            setting = await session.scalar(
+                select(AppSetting).where(
+                    AppSetting.owner_id == self.owner, AppSetting.key == "inference"
+                )
+            )
+            value = {"provider": self.agent.provider.name, "model": self.agent.provider.model}
+            if setting:
+                setting.value = value
+            else:
+                session.add(AppSetting(owner_id=self.owner, key="inference", value=value))
+
+    async def create(self):
+        async with self.sessions.begin() as session:
+            conversation = Conversation(owner_id=self.owner, title="New conversation")
+            session.add(conversation)
+            await session.flush()
+        return conversation
+
+    async def conversations(self):
+        async with self.sessions() as session:
+            return list(
+                await session.scalars(
+                    select(Conversation)
+                    .where(Conversation.owner_id == self.owner)
+                    .order_by(Conversation.updated_at.desc())
+                )
+            )
+
+    async def detail(self, conversation_id: UUID):
+        async with self.sessions() as session:
+            conversation = await session.scalar(
+                select(Conversation).where(
+                    Conversation.id == conversation_id, Conversation.owner_id == self.owner
+                )
+            )
+            if not conversation:
+                raise MissingConversation
+            messages = list(
+                await session.scalars(
+                    select(Message)
+                    .where(
+                        Message.conversation_id == conversation_id, Message.owner_id == self.owner
+                    )
+                    .order_by(Message.created_at, Message.id)
+                )
+            )
+            runs = list(
+                await session.scalars(
+                    select(AgentRun)
+                    .where(
+                        AgentRun.conversation_id == conversation_id, AgentRun.owner_id == self.owner
+                    )
+                    .order_by(AgentRun.created_at)
+                )
+            )
+            tools = list(
+                await session.scalars(
+                    select(ToolExecution)
+                    .where(
+                        ToolExecution.run_id.in_([run.id for run in runs]),
+                        ToolExecution.owner_id == self.owner,
+                    )
+                    .order_by(ToolExecution.sequence)
+                )
+            )
+            return conversation, messages, runs, tools
+
+    async def read_notes(self, owner_id: UUID):
+        async with self.sessions() as session:
+            notes = await session.scalars(
+                select(Note)
+                .where(Note.owner_id == owner_id)
+                .order_by(Note.created_at, Note.id)
+                .limit(20)
+            )
+            return [{"title": note.title, "body": note.body[:4000]} for note in notes]
+
+    async def send(self, conversation_id: UUID, content: str):
+        content = self.agent.redactor.text(content)
+        try:
+            async with self.sessions.begin() as session:
+                conversation = await session.scalar(
+                    select(Conversation)
+                    .where(Conversation.id == conversation_id, Conversation.owner_id == self.owner)
+                    .with_for_update()
+                )
+                if not conversation:
+                    raise MissingConversation
+                active = await session.scalar(
+                    select(AgentRun.id).where(
+                        AgentRun.conversation_id == conversation_id, AgentRun.status == "running"
+                    )
+                )
+                if active:
+                    raise ConversationBusy
+                previous = list(
+                    await session.scalars(
+                        select(Message)
+                        .where(
+                            Message.conversation_id == conversation_id,
+                            Message.owner_id == self.owner,
+                        )
+                        .order_by(Message.created_at.desc(), Message.id.desc())
+                        .limit(40)
+                    )
+                )
+                run = AgentRun(
+                    owner_id=self.owner,
+                    conversation_id=conversation_id,
+                    provider=self.agent.provider.name,
+                    model=self.agent.provider.model,
+                    status="running",
+                )
+                session.add(run)
+                await session.flush()
+                session.add(
+                    Message(
+                        owner_id=self.owner,
+                        conversation_id=conversation_id,
+                        run_id=run.id,
+                        role="user",
+                        content=content,
+                    )
+                )
+                if not previous:
+                    conversation.title = " ".join(content.split())[:80]
+                conversation.updated_at = datetime.now(UTC)
+        except IntegrityError as exc:
+            if getattr(exc.orig, "sqlstate", None) == "23505":
+                raise ConversationBusy from exc
+            raise
+
+        history = [CoreMessage(role=m.role, content=m.content) for m in reversed(previous)]
+        history.append(CoreMessage(role="user", content=content))
+        observer = Audit(self.sessions, self.owner, run.id)
+        context = ToolContext(self.owner, LOCAL_PERMISSIONS, self.read_notes)
+        try:
+            answer = await self.agent.run(history, context, observer)
+        except RunError as exc:
+            await self.finish(run.id, conversation_id, error_code=exc.code, error_message=str(exc))
+        except asyncio.CancelledError:
+            await self.finish(
+                run.id,
+                conversation_id,
+                error_code="interrupted",
+                error_message="Execution was cancelled.",
+            )
+            raise
+        except Exception:
+            await self.finish(
+                run.id,
+                conversation_id,
+                error_code="internal_error",
+                error_message="Execution failed unexpectedly.",
+            )
+        else:
+            await self.finish(run.id, conversation_id, answer=answer)
+        return run.id
+
+    async def finish(
+        self, run_id, conversation_id, *, answer=None, error_code=None, error_message=None
+    ):
+        async with self.sessions.begin() as session:
+            now = datetime.now(UTC)
+            run = await session.get(AgentRun, run_id)
+            run.status = (
+                "completed"
+                if answer is not None
+                else "interrupted"
+                if error_code == "interrupted"
+                else "failed"
+            )
+            run.error_code = error_code
+            run.error_message = self.agent.redactor.text(error_message) if error_message else None
+            run.finished_at = now
+            await session.execute(
+                update(ToolExecution)
+                .where(ToolExecution.run_id == run_id, ToolExecution.status == "running")
+                .values(status="interrupted", finished_at=now)
+            )
+            if answer is not None:
+                session.add(
+                    Message(
+                        owner_id=self.owner,
+                        conversation_id=conversation_id,
+                        run_id=run_id,
+                        role="assistant",
+                        content=answer,
+                    )
+                )
+            await session.execute(
+                update(Conversation)
+                .where(Conversation.id == conversation_id, Conversation.owner_id == self.owner)
+                .values(updated_at=now)
+            )
+
+
+class Audit:
+    def __init__(self, sessions, owner, run_id):
+        self.sessions = sessions
+        self.owner = owner
+        self.run_id = run_id
+
+    async def usage(self, step: int, usage: Usage | None):
+        async with self.sessions.begin() as session:
+            session.add(
+                ModelUsage(
+                    owner_id=self.owner,
+                    run_id=self.run_id,
+                    step=step,
+                    input_tokens=usage.input_tokens if usage else None,
+                    output_tokens=usage.output_tokens if usage else None,
+                )
+            )
+
+    async def tool_started(self, sequence: int, call: ToolCall):
+        async with self.sessions.begin() as session:
+            session.add(
+                ToolExecution(
+                    owner_id=self.owner,
+                    run_id=self.run_id,
+                    sequence=sequence,
+                    call_id=call.id,
+                    name=call.name,
+                    arguments=call.arguments,
+                    status="running",
+                )
+            )
+
+    async def tool_finished(self, sequence: int, result: ToolResult):
+        rejected = result.data.get("error") in (
+            "unknown_tool",
+            "permission_denied",
+            "invalid_arguments",
+        )
+        async with self.sessions.begin() as session:
+            await session.execute(
+                update(ToolExecution)
+                .where(ToolExecution.run_id == self.run_id, ToolExecution.sequence == sequence)
+                .values(
+                    status="completed" if result.ok else "rejected" if rejected else "failed",
+                    result=result.data,
+                    finished_at=datetime.now(UTC),
+                )
+            )

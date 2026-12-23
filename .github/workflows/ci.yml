@@ -1,0 +1,108 @@
+name: CI
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: tmkai
+          POSTGRES_PASSWORD: tmkai
+          POSTGRES_DB: tmkai_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U tmkai -d tmkai_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgresql+psycopg://tmkai:tmkai@127.0.0.1:5432/tmkai_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.12.20"
+          enable-cache: true
+      - run: uv sync --locked
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run pytest
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm run build
+  compose:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cp .env.example .env
+      - run: docker compose config --quiet
+      - run: docker compose up --build --wait --wait-timeout 120
+      - name: Verify local tool execution
+        run: |
+          python3 - <<'PY'
+          import json
+          import urllib.request
+          from pathlib import Path
+
+          base = "http://127.0.0.1:8000"
+          def call(path, body=None):
+              data = json.dumps(body).encode() if body is not None else None
+              req = urllib.request.Request(base + path, data=data, headers={"Content-Type": "application/json"})
+              with urllib.request.urlopen(req, timeout=15) as response:
+                  return json.load(response)
+          assert call("/ready")["status"] == "ready"
+          with urllib.request.urlopen("http://127.0.0.1:3000/", timeout=10) as response:
+              assert response.status == 200
+          cid = call("/api/conversations", {})["id"]
+          call(f"/api/conversations/{cid}/messages", {"content": "Calculate 24 * 7"})
+          detail = call(f"/api/conversations/{cid}")
+          assert detail["messages"][-1]["content"] == "The result is 168.0."
+          assert detail["runs"][0]["tools"][0]["result"]["value"] == 168
+          Path("/tmp/tmkai-ci-conversation").write_text(cid)
+          PY
+      - run: docker compose restart api
+      - name: Verify persistent history after restart
+        run: |
+          python3 - <<'PY'
+          import json
+          import time
+          import urllib.request
+          from pathlib import Path
+
+          cid = Path("/tmp/tmkai-ci-conversation").read_text()
+          for attempt in range(30):
+              try:
+                  with urllib.request.urlopen(f"http://127.0.0.1:8000/api/conversations/{cid}", timeout=2) as response:
+                      detail = json.load(response)
+                  break
+              except OSError:
+                  time.sleep(1)
+          else:
+              raise RuntimeError("API failed to restart")
+          assert len(detail["messages"]) == 2
+          assert detail["runs"][0]["tools"][0]["result"]["value"] == 168
+          PY
+      - if: failure()
+        run: docker compose logs
+      - if: always()
+        run: docker compose down

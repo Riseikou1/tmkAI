@@ -1,0 +1,27 @@
+[project]
+name = "tmkai"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "fastapi==0.121.0", "pydantic==2.11.10", "pydantic-settings==2.11.0",
+  "sqlalchemy==2.0.44", "alembic==1.17.2", "psycopg[binary]==3.2.13",
+  "openai==2.8.1", "uvicorn==0.38.0", "jsonschema==4.25.1",
+]
+
+[dependency-groups]
+dev = ["pytest==8.4.2", "pytest-asyncio==1.2.0", "httpx==0.28.1", "ruff==0.14.4"]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+pythonpath = ["packages/core", "apps/api"]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+markers = ["integration: requires a dedicated PostgreSQL test database", "live: explicitly enabled external API smoke test"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "ASYNC"]

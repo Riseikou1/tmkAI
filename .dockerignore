@@ -1,0 +1,13 @@
+.git
+.venv
+**/__pycache__
+**/node_modules
+**/.next
+.env
+.env.*
+!.env.example
+.agents
+.codex
+.aws
+.pytest_cache
+.ruff_cache
