@@ -2,6 +2,7 @@
 
 import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { api, Conversation, Detail, Settings, Tool } from "./api";
+import { ExecutionDetails, InferencePanel } from "./inference";
 
 const suggestions = [
   { icon: "◷", title: "Current time", prompt: "What time is it?" },
@@ -81,6 +82,8 @@ export default function Workspace() {
     return () => { alive = false; };
   }, [selected, refreshDetail]);
 
+  const activeProvider = settings?.providers.find(item => item.id === settings.provider);
+  const missingKey = settings?.connection.status === "missing_key";
   const running = !!detail?.runs.some(run => run.status === "running");
   useEffect(() => {
     if (!selected || !(pending || running)) return;
@@ -120,7 +123,7 @@ export default function Workspace() {
   async function send(event: FormEvent) {
     event.preventDefault();
     const content = draft.trim();
-    if (!content || pending || running || creating || loading) return;
+    if (!content || pending || running || creating || loading || missingKey) return;
     setPending(true); setError(""); setDraft("");
     let id = selected;
     try {
@@ -153,18 +156,20 @@ export default function Workspace() {
         <button className="settings-button" aria-expanded={showSettings} onClick={() => { setShowSettings(!showSettings); setSidebar(false); }}>
           <span className="settings-icon">⚙</span><span><strong>Inference settings</strong><small>{settings ? settings.model : "Unavailable"}</small></span><span className="chevron">›</span>
         </button>
-        <div className="profile"><span className="avatar">L</span><div><strong>Local workspace</strong><small>Single user · M1</small></div></div>
+        <div className="profile"><span className="avatar">L</span><div><strong>Local workspace</strong><small>Single user · M2</small></div></div>
       </div>
     </aside>
     <main className="main">
       <header className="topbar">
         <div className="topbar-title"><button className="mobile-toggle" aria-label="Open sidebar" onClick={() => setSidebar(true)}>☰</button><span>{detail?.conversation.title || "Assistant"}</span></div>
-        <button className="provider-pill" onClick={() => setShowSettings(!showSettings)} aria-expanded={showSettings}><span className={"dot " + (settings ? "connected" : "")} />{settings ? (settings.provider === "mock" ? "Mock provider" : "OpenAI") : "API unavailable"}<span>⌄</span></button>
+        <button className="provider-pill" onClick={() => setShowSettings(!showSettings)} aria-expanded={showSettings}>
+          <span className={"dot " + (settings?.connection.status === "ready" ? "connected" : "")} />
+          {activeProvider?.label ?? "API unavailable"}<span>⌄</span>
+        </button>
       </header>
-      {showSettings && <section className="settings-panel" aria-label="Inference settings">
-        <div className="settings-heading"><h2>Inference settings</h2><button onClick={() => setShowSettings(false)} aria-label="Close settings">×</button></div>
-        {settings ? <><dl><dt>Provider</dt><dd>{settings.provider}</dd><dt>Model</dt><dd>{settings.model}</dd><dt>Tool calling</dt><dd>{settings.capabilities.tools ? "Available" : "Unavailable"}</dd><dt>Structured outputs</dt><dd>{settings.capabilities.structured_outputs ? "Available" : "Unavailable"}</dd><dt>Execution limit</dt><dd>{settings.limits.steps} steps · {settings.limits.tool_calls} calls</dd><dt>Deadline</dt><dd>{settings.limits.deadline}s</dd></dl><p>Configure inference in the server environment and restart the API.</p></> : <p>Connect the API to view inference settings.</p>}
-      </section>}
+      {showSettings && (settings
+        ? <InferencePanel settings={settings} onChange={setSettings} onClose={() => setShowSettings(false)} />
+        : <section className="settings-panel" aria-label="Inference settings"><p>Connect the API to view inference settings.</p></section>)}
       <div className="conversation-scroll">
         {error && <div className="error-banner" role="alert"><span>{error}</span><button onClick={() => { if (!settings) void initialize(); else if (selected) void refreshDetail(selected).then(() => setError("")).catch(() => {}); else setError(""); }}>{settings ? "Refresh" : "Retry"}</button></div>}
         {loading || detailLoading ? <div className="loading-state" role="status"><span className="spinner" /> Loading workspace…</div> : empty ? <section className="empty-state">
@@ -178,6 +183,8 @@ export default function Workspace() {
             return <article key={message.id} className={"message " + message.role}>
               <div className="message-meta"><span className={message.role === "assistant" ? "message-mark" : "user-mark"}>{message.role === "assistant" ? "t·" : "L"}</span><strong>{message.role === "assistant" ? "tmkAI" : "You"}</strong><time>{dateLabel(message.created_at)}</time></div>
               <div className="message-content">{message.content}</div>
+              {run && (message.role === "assistant" || run.status !== "completed") &&
+                <ExecutionDetails run={run} settings={settings} />}
               {message.role === "user" && run && <div className="run-activity">
                 {run.tools.length > 0 && <div className="activity-label">TOOL ACTIVITY</div>}
                 {run.tools.map(tool => <ToolActivity key={tool.id} tool={tool} />)}
@@ -196,9 +203,12 @@ export default function Workspace() {
             onChange={event => setDraft(event.target.value)} onKeyDown={event => {
               if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); }
             }} disabled={loading || !settings} />
-          <div className="composer-bottom"><span><span className="dot connected" /> {busy ? "Working…" : "Local workspace"}</span><button type="submit" aria-label="Send message" disabled={!draft.trim() || busy || loading || !settings}>↑</button></div>
+          <div className="composer-bottom"><span><span className="dot connected" /> {busy ? "Working…" : "Local workspace"}</span><button type="submit" aria-label="Send message" disabled={!draft.trim() || busy || loading || !settings || missingKey}>↑</button></div>
         </form>
-        <div className="composer-note">{settings?.provider === "mock" ? "Mock mode · No external API calls" : "OpenAI inference · Local conversation storage"}</div>
+        <div className="composer-note">{missingKey ? <button onClick={() => setShowSettings(true)}>Set an API key to send messages</button> :
+          activeProvider?.mode === "mock" ? "Mock mode · No external API calls" :
+          activeProvider?.mode === "local" ? "Local inference · Ollama" :
+          activeProvider?.mode === "cloud" ? `Cloud BYOK · ${activeProvider.label}` : "Local workspace"}</div>
       </footer>
     </main>
   </div>;
