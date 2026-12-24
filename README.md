@@ -2,7 +2,7 @@
 
 A self-hostable personal intelligence system built around persistent context, model-independent inference, delegated tools and verifiable execution. The goal is a proactive operating layer across a person's digital life.
 
-**Current release: Milestone 1 foundation.** This local, single-user application supports persistent conversations, bounded read-only tool execution, mock inference and OpenAI BYOK. It requires neither a GPU nor an API key in its default configuration.
+**Current release: Milestone 2 inference gateway.** The local, single-user workstation supports persistent conversations, bounded read-only tools, and five inference providers. The default mock mode runs without API keys, external inference, or a GPU.
 
 > Local development only. The application has no authentication and uses a fixed local profile. Keep services bound to localhost. Do not expose this setup to the public internet.
 
@@ -53,27 +53,44 @@ npm run dev
 
 The frontend dev server polls for file changes once per second to avoid Watchpack `ENOSPC` errors when Linux runs out of inotify watches. To use native watchers when the system has capacity, run `WATCHPACK_POLLING=false npm run dev`.
 
-Open [http://localhost:3000](http://localhost:3000). If ports are already in use, adjust the local server ports, `FRONTEND_ORIGINS`, and the frontend's build-time `NEXT_PUBLIC_API_URL` consistently. The API credentials belong only in the server environment. The browser needs only the public API URL.
+Open [http://localhost:3000](http://localhost:3000). If ports are already in use, adjust the local server ports, `FRONTEND_ORIGINS`, and the frontend's build-time `NEXT_PUBLIC_API_URL` consistently. The browser needs the local API URL. Inference keys can be configured in the server environment or entered for the current server session in the workstation.
 
 ## Try the vertical slice
 
-Create a conversation, then send **Calculate 24 * 7**. The mock provider requests the arithmetic tool, the registry validates and executes it, and the assistant returns the result. Expand the tool activity to inspect the actual arguments and result. Try **What time is it?** and **Show my notes**. The migration seeds a clearly labeled example note for the local profile.
+Create a conversation, then send **Calculate 24 * 7**. The mock provider requests the arithmetic tool, the registry validates and executes it, and the assistant returns the result. Expand tool activity to inspect arguments and results. Expand the provider and model label below a response to see run status, latency, request counts, and token usage where available. Try **What time is it?** and **Show my notes**. The migration seeds a clearly labeled example note for the local profile.
 
 The deterministic mock recognizes specific demonstration prompts. Its token usage is unknown and is stored as null. The conversation and execution audit are stored in PostgreSQL.
 
 ## Configure inference
 
-The default environment uses `PROVIDER=mock` and `MODEL=mock-v1`. To opt in to OpenAI BYOK, edit the server's `.env`:
+Open **Inference settings**, choose a provider and model, and use **Test connection** to check that the selected model is available. For Ollama, **Discover installed models** lists local tags. **Save settings** activates the selection for new requests and keeps the non-secret preferences across server restarts. An active run keeps the configuration it started with.
 
-```dotenv
-PROVIDER=openai
-MODEL=gpt-5.4-mini
-OPENAI_API_KEY=<your OpenAI API key>
-```
+| Provider | Default model | Credential or endpoint |
+| --- | --- | --- |
+| Deterministic mock | `mock-v1` | None |
+| OpenAI | `gpt-6-luna` | `OPENAI_API_KEY` |
+| Anthropic Claude | `claude-haiku-5-5` | `ANTHROPIC_API_KEY` |
+| Google Gemini | `gemini-3.5-flash-lite` | `GEMINI_API_KEY` |
+| Ollama | `qwen3.5:4b` | `OLLAMA_ENDPOINT`, default `http://127.0.0.1:11434` |
 
-Restart the API (recreate the API container when using Compose). Settings are read-only in the frontend. The provider adapter has a conservative capability catalog for documented models, including GPT-5.4 mini and GPT-6 Luna when using your own key. Older entries may be deprecated. Unrecognized model IDs use text inference with tool calling and structured output disabled until their capabilities are documented and added.
+Set `PROVIDER` and optional `MODEL` in the server environment to choose defaults before the first workstation save. OpenAI BYOK starts with GPT-6 Luna. Choose another model such as `gpt-5.4-mini` if your OpenAI account supports it, or use **Use default model** to return to Luna. Each provider remembers its saved model choice. Unlisted cloud models default to text-only capability metadata.
 
-OpenAI inference transmits the relevant conversation and returned tool data to OpenAI. API usage is charged to your account. Mock mode requires no external inference service. See the [architecture](docs/ARCHITECTURE.md) for execution limits, credential handling and privacy boundaries.
+Cloud keys entered in the workstation override their corresponding environment key until you clear the session key or restart the API. Clearing the session key restores the environment key if one is configured. Set environment keys in the server's `.env` or export them when starting the API to keep credentials across restarts. Provider and model connection checks use metadata endpoints. Sending a message in cloud mode transmits conversation context and relevant tool results to the selected provider and may incur usage charges. Switching to mock or Ollama requires an explicit selection. A failed request stays with its selected provider.
+
+### Optional Ollama setup
+
+Point the API at an existing Ollama server. The recommended tag is [`qwen3.5:4b`](https://ollama.com/library/qwen3.5:4b). It must already be installed on the selected Ollama server. tmkAI uses the server's installed model list and reports a missing model when the tag is absent.
+
+For native development the default points to loopback. In Docker, loopback points inside the API container. To connect to a host server, use `http://host.docker.internal:11434` and make Ollama reachable on the Docker host interface. On Linux a loopback-only host Ollama usually needs to bind to the Docker bridge interface for this setup. Keep that listener local to the host and container network. The endpoint accepts loopback, private IP literals, and `host.docker.internal`.
+
+| Inference budget | Default |
+| --- | --- |
+| `PROVIDER_TIMEOUT` | 20 seconds per cloud or mock request |
+| `EXECUTION_DEADLINE` | 60 seconds for the cloud or mock agent loop |
+| `OLLAMA_TIMEOUT` | 120 seconds per local request |
+| `OLLAMA_EXECUTION_DEADLINE` | 240 seconds for the local agent loop |
+
+See the [architecture](docs/ARCHITECTURE.md) for capability, privacy, and telemetry semantics.
 
 ## Test and lint
 
@@ -99,13 +116,22 @@ TEST_DATABASE_URL=postgresql+psycopg://tmkai:tmkai@127.0.0.1:5432/tmkai_test uv 
 
 Integration tests create and remove their own uniquely named schema. They exercise migration upgrade/downgrade/re-upgrade, verify schema drift, and check persisted conversations and audit records. They are skipped when `TEST_DATABASE_URL` is absent. A configured test database is required in CI. No external model requests are made by default.
 
-The optional paid OpenAI smoke test is run only with explicit opt-in. Export the key through your local environment and run:
+Live smoke tests run only with explicit per-provider opt-in. Export the corresponding API key for cloud tests. Each cloud smoke test makes one real inference request and may incur usage charges.
 
 ```bash
-RUN_OPENAI_SMOKE=1 OPENAI_SMOKE_MODEL=gpt-5.4-mini uv run pytest -m live
+RUN_OPENAI_SMOKE=1 OPENAI_SMOKE_MODEL=gpt-6-luna uv run pytest -m live -k openai
+RUN_ANTHROPIC_SMOKE=1 ANTHROPIC_SMOKE_MODEL=claude-haiku-5-5 uv run pytest -m live -k anthropic
+RUN_GEMINI_SMOKE=1 GEMINI_SMOKE_MODEL=gemini-3.5-flash-lite uv run pytest -m live -k gemini
+RUN_OLLAMA_SMOKE=1 OLLAMA_SMOKE_MODEL=qwen3.5:4b uv run pytest -m live -k 'ollama and not qwen'
+RUN_OLLAMA_QWEN_SMOKE=1 uv run pytest -m live -k ollama_qwen
 ```
 
-Use a valid model ID and active credentials. The test performs a real API request.
+CI audits the locked Python and npm dependencies. For the same Python check locally:
+
+```bash
+uv export --locked --quiet --no-emit-project --format requirements-txt -o /tmp/tmkai-requirements.txt
+uvx pip-audit==2.10.0 --disable-pip -r /tmp/tmkai-requirements.txt
+```
 
 ## Repository
 
@@ -126,8 +152,9 @@ Python dependencies and transitive versions are locked in `uv.lock`. The web app
 
 - [Architecture](docs/ARCHITECTURE.md)
 - [Roadmap](docs/ROADMAP.md)
+- [Milestone 2 implementation and verification](docs/milestones/M02.md)
 - [Milestone 1 implementation and verification](docs/milestones/M01.md)
 - [Architecture decisions](docs/decisions/)
 - [Contributor and agent guidance](AGENTS.md)
 
-The longer-term platform includes external application integrations, durable autonomous responsibilities, personal memory, multiple inference providers and optional tmkAI Cloud. Their planned milestones are described in the roadmap.
+The longer-term platform includes external application integrations, durable autonomous responsibilities, personal memory and optional tmkAI Cloud. Their planned milestones are described in the roadmap.

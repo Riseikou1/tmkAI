@@ -33,7 +33,11 @@ jobs:
       - run: uv sync --locked
       - run: uv run ruff check .
       - run: uv run ruff format --check .
-      - run: uv run pytest
+      - run: uv run pytest -m "not live"
+      - name: Audit locked Python dependencies
+        run: |
+          uv export --locked --quiet --no-emit-project --format requirements-txt -o /tmp/tmkai-requirements.txt
+          uvx pip-audit==2.10.0 --disable-pip -r /tmp/tmkai-requirements.txt
   frontend:
     runs-on: ubuntu-latest
     defaults:
@@ -79,6 +83,10 @@ jobs:
           detail = call(f"/api/conversations/{cid}")
           assert detail["messages"][-1]["content"] == "The result is 168.0."
           assert detail["runs"][0]["tools"][0]["result"]["value"] == 168
+          assert detail["runs"][0]["model_calls"] == 2
+          assert detail["runs"][0]["input_tokens"] is None
+          settings = call("/api/settings", {"provider": "ollama", "model": "qwen3.5:4b"})
+          assert settings["provider"] == "ollama"
           Path("/tmp/tmkai-ci-conversation").write_text(cid)
           PY
       - run: docker compose restart api
@@ -101,6 +109,9 @@ jobs:
           else:
               raise RuntimeError("API failed to restart")
           assert len(detail["messages"]) == 2
+          with urllib.request.urlopen("http://127.0.0.1:8000/api/settings", timeout=2) as response:
+              settings = json.load(response)
+          assert (settings["provider"], settings["model"]) == ("ollama", "qwen3.5:4b")
           assert detail["runs"][0]["tools"][0]["result"]["value"] == 168
           PY
       - if: failure()

@@ -33,8 +33,11 @@ class Audit:
     results: list[ToolResult] = field(default_factory=list)
     usages: list = field(default_factory=list)
 
-    async def usage(self, step, usage):
-        self.usages.append((step, usage))
+    async def model_started(self, step):
+        pass
+
+    async def model_finished(self, step, usage, latency_ms, error_code):
+        self.usages.append((step, usage, latency_ms, error_code))
 
     async def tool_started(self, sequence, call):
         self.calls.append(call)

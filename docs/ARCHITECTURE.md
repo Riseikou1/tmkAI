@@ -2,7 +2,7 @@
 
 ## Intent and boundary
 
-tmkAI aims to become a self-hostable personal intelligence platform with persistent context, an orchestrator, predictable workflows, agentic planning, integrations, and proactive responsibilities. The first milestone implements a local conversation-to-tool vertical slice using a lightweight custom harness in a modular monolith.
+tmkAI aims to become a self-hostable personal intelligence platform with persistent context, an orchestrator, predictable workflows, agentic planning, integrations, and proactive responsibilities. The modular monolith uses a bounded agent harness and a shared inference gateway. Models can request registered read-only tools through the same permission and audit path.
 
 ## Components
 
@@ -12,9 +12,10 @@ flowchart LR
     A --> S[Conversation service]
     S --> D[(PostgreSQL)]
     S --> R[Bounded agent]
-    R --> P[Provider contract]
-    P --> M[Deterministic mock]
-    P --> O[OpenAI Responses adapter]
+    S --> G[Inference settings and gateway]
+    G --> P[Provider registry and client leases]
+    R --> P
+    P --> M[Mock · OpenAI · Claude · Gemini · Ollama]
     R --> T[Tool registry and permission policy]
     T --> C[Clock and arithmetic]
     T --> N[Owner-scoped note reader]
@@ -24,38 +25,43 @@ flowchart LR
 ```
 
 - **Transport** defines HTTP request and response types, handles validation, local-origin access and safe errors. Core execution does not depend on HTTP.
-- **Application service** establishes local identity, retrieves conversation history, records runs, manages database transactions and implements the observer and note reader.
+- **Application service** establishes local identity, retrieves conversation history, captures inference settings for each run, manages database transactions, and implements the observer and note reader.
 - **Core** declares message, tool, result, capability, usage and error representations. The agent calls providers and tools through explicit interfaces. This package requires no database or web framework.
 - **PostgreSQL** stores users, conversations, messages, runs, tool executions, provider usage, non-secret settings and notes. Alembic controls schema changes.
-- **Workstation** loads server-backed history and settings, sends messages, polls active runs, and renders persisted tool input, output and status.
+- **Workstation** loads server-backed history and settings, sends messages, polls active runs, and configures inference, and renders persisted tool activity, request timing, usage, and status.
 
-## Inference modes
+## Inference gateway
 
-| Mode | Intended provider | M1 status |
-| --- | --- | --- |
-| Development | Deterministic MockProvider | Implemented, default |
-| BYOK | OpenAI, Anthropic Claude, Google Gemini | OpenAI Responses API implemented. Claude and Gemini planned for M2 |
-| Local | Qwen3.5 4B through Ollama | Planned for M2 |
-| Managed | GPT-6 Luna (`gpt-6-luna`) via tmkAI Cloud | Planned for M9 with subscriptions and billing |
+The API composes the reusable `Gateway` with registered `ProviderDefinition` entries. Each entry supplies a factory, mode, model metadata, and optional configuration. Adapters implement the same async completion contract for messages, tool requests and results, structured output, refusals, and usage. Registration adds a provider without changing the agent loop or the tool registry. The gateway has no FastAPI or SQLAlchemy dependencies. See [ADR 0006](decisions/0006-runtime-inference-gateway.md).
 
-Provider choice and model ID are server configuration. All providers will use the same core message, tool and persistence infrastructure.
+| Provider | Integration and continuation |
+| --- | --- |
+| Mock | Deterministic demonstration prompts for the local clock, arithmetic, and notes. Token measurements are unavailable. |
+| OpenAI | Async SDK and Responses API. Replay function calls, matching call results, and encrypted reasoning items if present. Use `store=False`. |
+| Anthropic | Versioned Messages API over async HTTP. Group parallel tool results in one user turn and correlate them by `tool_use_id`. |
+| Gemini | Google Gen AI SDK with stateless GenerateContent. Disable SDK automatic function invocation and replay model parts with thought signatures. Keep function response order and wire IDs where supplied. |
+| Ollama | Async local HTTP. Inspect installed tags and model metadata before starting a run. Replay tool results by function name in request order and keep reasoning fields in memory for continuation. |
 
-The OpenAI adapter uses the official async SDK and the Responses API. It translates function declarations, `function_call` items and matching `function_call_output` items using their call IDs. Within a run it replays response output items, including encrypted reasoning when supplied, with `store=False`. The persisted transcript contains visible user and assistant text plus separate tool audits. Structured outputs are available through the internal API for documented capable models, with strict schema requests and local JSON Schema validation. Refusals and incomplete responses are handled explicitly. The mock reports no structured-output support or token counts.
+Each run holds an immutable configuration snapshot and borrows a client. The gateway reuses one current client per provider. Changing a model, credential or endpoint retires the previous client when its last borrower finishes. Draft probes use temporary clients. The API shuts down its pool when the process stops. Ordinary generation never changes providers automatically.
 
-The adapter requests no reasoning effort for the verified GPT-5.4 mini and GPT-6 Luna entries to keep demonstration requests within the output budget. SDK retries are disabled so the harness controls time and attempts. Provider calls are cancellable async operations. Authentication, rate-limit, timeout, API and incomplete-response errors produce normalized messages. Unknown models have conservative text-only capabilities. Current capability entries include GPT-5.4 mini and GPT-6 Luna, plus earlier GPT-4.1 and GPT-4o variants where still available.
+Cloud model capabilities come from a catalog of exact documented IDs. An unknown ID uses conservative text-only defaults. Ollama uses `/api/tags` and `/api/show` to verify installation and read text, tools, vision and model context metadata. Schema-constrained local output is enabled for a small catalog because Ollama's model metadata does not advertise it independently. Local cloud-forwarded tags are excluded. Advertised context limits describe models and can exceed the server's effective context configuration.
 
-References: [OpenAI function calling](https://developers.openai.com/api/docs/guides/function-calling), [Structured outputs](https://developers.openai.com/api/docs/guides/structured-outputs), [reasoning continuity](https://developers.openai.com/api/docs/guides/reasoning), [OpenAI Python SDK](https://github.com/openai/openai-python), [GPT-5.4 mini](https://developers.openai.com/api/docs/models/gpt-5.4-mini), [GPT-6 Luna](https://developers.openai.com/api/docs/models/gpt-6-luna).
+Adapters enforce the advertised capabilities before submitting unsupported requests. Structured outputs are validated locally with a JSON Schema validator with remote retrieval disabled. Adapters may reject combined tools and structured output when that combination is unsupported by the integration. The workstation supports text and read-only tool interaction. Its vision and streaming indicators report model capabilities.
+
+Cloud connection tests retrieve model metadata for the configured account. Ollama checks reachability and local model metadata. Connection checks do not send a conversation or run inference. A successful check confirms metadata access at that time. Actual runs measure generation and report provider auth, rate limits, unavailable models, timeout, incomplete response, malformed response, and other normalized conditions. A refusal is shown as assistant text and recorded on the model request.
+
+References include [OpenAI function calling](https://developers.openai.com/api/docs/guides/function-calling), [OpenAI structured output](https://developers.openai.com/api/docs/guides/structured-outputs), [Claude tool results](https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls), [Claude structured output](https://platform.claude.com/docs/en/build-with-claude/structured-outputs), [Google Gen AI libraries](https://ai.google.dev/gemini-api/docs/libraries), [Gemini function calling](https://ai.google.dev/gemini-api/docs/function-calling), [Gemini structured output](https://ai.google.dev/gemini-api/docs/structured-output), [Ollama model details](https://docs.ollama.com/api-reference/show-model-details), and [Ollama chat](https://docs.ollama.com/api/chat).
 
 ## Runtime
 
-1. Lock the selected owner-scoped conversation row and reject a simultaneous run. Persist the user message and a running record in one transaction.
+1. Capture the current inference settings. Lock the owner-scoped conversation row, reject a simultaneous run, and persist the user message and running record in one transaction.
 2. Load the most recent 40 prior messages and append the request.
 3. Select registered tools whose required permissions are granted by the local policy and whose side-effect classification is read-only.
-4. Request an assistant response under the provider timeout. Persist known token usage or null counts.
+4. Persist the model request start, call the provider under the per-request timeout, and record the elapsed time, available token counts, and any normalized failure.
 5. For each call, record its requested name and arguments, resolve the registry identifier, validate the input schema and enforce permissions.
 6. Execute the registered async handler under its time budget. Validate the output against its declared schema, redact credentials, and persist the outcome before returning the result to the provider.
 7. Continue until the provider returns a final response or the run reaches a budget or unrecoverable error.
-8. Persist final assistant text and terminal run status together. On cancellation, mark the run interrupted. On startup, mark previously running records interrupted.
+8. Persist final assistant text, run duration, and terminal status together. A disconnected HTTP client cancels its active execution. Cancellation or a later startup marks unfinished attempts interrupted.
 
 Transaction boundaries are short. No database transaction is held open during model calls. A PostgreSQL partial unique index independently enforces one active run per conversation. The service is single-process, so startup interruption handling assumes one API worker. Durable leasing, retries, resumable planning, deterministic workflow routing and specialized agents follow in later milestones.
 
@@ -67,12 +73,14 @@ Transaction boundaries are short. No database transaction is held open during mo
 | Tool calls | 8 |
 | Overall agent deadline | 60 s |
 | Per-tool timeout | 5 s, capped further by the registered tool |
-| Provider timeout | 20 s |
+| Cloud or mock provider timeout | 20 s |
+| Ollama provider timeout | 120 s |
+| Ollama agent deadline | 240 s |
 | OpenAI output token cap | 2048 |
 | User message limit | 12,000 characters |
 | Tool argument limit | 16,384 characters |
 
-The deadline bounds the agent loop, including audit operations. Initial and final database transactions are outside that loop. A deadline or cancellation does not guarantee that a remote provider stopped processing or charging for a request.
+The deadline bounds the agent loop, including audit operations. Initial and final database transactions and the bounded Ollama preflight are outside that loop. A deadline or cancellation does not guarantee that a remote provider stopped processing or charging for a request.
 
 ## Tools
 
@@ -90,19 +98,23 @@ Arithmetic uses floating-point numbers with bounded operands and output validati
 
 The migration creates a local profile and a labeled sample note. Conversations, messages, runs, note records, tool execution, usage and application settings have user ownership. Composite foreign keys enforce ownership consistency between conversations, runs, messages, tool and usage records. Unique constraints prevent duplicate per-run records and per-user setting names. PostgreSQL assigns timestamp defaults; terminal run and tool statuses include finish times.
 
-No vector database, embedding retrieval, or graph memory is required for M1. Conversation history is persisted and recent history is loaded into inference. The note reader is a deliberately narrow example of retrieving existing data.
+The persisted inference preference uses an owner-scoped settings key for the active provider, model choices, and Ollama endpoint. The M1 environment-derived setting is retained for downgrade compatibility. Earlier messages and tool audits remain readable. Conversation history is persisted and recent history is loaded into inference. The note reader is a deliberately narrow example of retrieving existing data.
+
+## Execution telemetry
+
+`agent_runs` stores the selected provider and model, terminal status, normalized error code, and elapsed execution milliseconds. `model_usage` stores one started attempt per run step, with completion status, elapsed request time, finish time, normalized error, and independently nullable token counts. Request timing measures the local wall time spent awaiting the adapter. Total execution time includes the database setup, local preflight if applicable, model calls, and tools through entry into the final persistence transaction. Both use a monotonic clock. Tool totals count recorded attempts, including rejections. The API returns individual requests and aggregates only metrics that are known for every attempt. Older records and restart-interrupted attempts can have missing measurements. The workstation displays unavailable values as a dash.
 
 ## Security boundary
 
 - Local development services bind loopback on the host. CORS and origin checking limit browser access to configured local origins, and trusted host validation restricts API host names. The API has no authentication. Anyone with local network/process access to those interfaces may act as the fixed local user.
 - Registered tools implement least privilege. A model may suggest an action; the deterministic policy controls execution. Mutating tools are denied even if a permission is present.
 - Every provider output and tool result is untrusted. Structured validation, finite budgets and allowlisting constrain execution. React renders messages as text.
-- Credentials reside in server environment variables. Pydantic wraps secret configuration, SQLAlchemy hides parameter values, API errors and provider errors are normalized, and configured credentials and common OpenAI key patterns are redacted from stored text and tool audits. Redaction is defense in depth and does not discover arbitrary sensitive information in user content.
-- Tool arguments, results and conversation messages are plaintext in the local database. OpenAI BYOK sends conversation context and tool results to the configured external provider. Authentication, encryption at rest, scoped approval, retention controls, robust request rate limits and full threat modeling are future work.
+- Credentials reside in server environment variables or in process memory for the single local profile. Settings responses expose the credential source. Current configured secrets and common key patterns are redacted from messages, tool arguments and outputs, and error details. SQLAlchemy hides bound parameter values. BYOK clients use fixed official endpoints.
+- Tool arguments, results and conversation messages are plaintext in the local database. Cloud BYOK sends conversation context and tool results to the selected provider. Ollama traffic is restricted to local endpoint forms and uses no proxy or redirect. Authentication, encryption at rest, scoped approval, retention controls, robust request rate limits and full threat modeling are future work.
 - No model-selected shell, browser, arbitrary network or code execution interface is registered.
 
 ## Dependency and development decisions
 
-Python 3.12, FastAPI with Pydantic v2, SQLAlchemy 2 with psycopg 3, Alembic and PostgreSQL 16 provide schema and transaction semantics. Next.js 15.5, React 19, TypeScript and Tailwind v4 provide the UI. Dependencies are explicitly pinned and transitive versions are locked. Docker Compose starts PostgreSQL with a health check, then starts the migrated API and browser frontend. The native path uses the same commands and lockfiles.
+Python 3.12, FastAPI with Pydantic v2, SQLAlchemy 2 with psycopg 3, Alembic and PostgreSQL 16 provide schema and transaction semantics. Next.js 15.5, React 19, TypeScript and Tailwind v4 provide the UI. Dependencies are explicitly pinned and transitive versions are locked. Docker Compose starts PostgreSQL with a health check, then starts the migrated API and browser frontend. Ollama is optional on both paths. Offline CI runs the same provider conformance cases against transport fixtures, with dedicated PostgreSQL integration tests and an independent Compose smoke job. The native path uses the same commands and lockfiles.
 
 Official references: [FastAPI](https://fastapi.tiangolo.com/tutorial/testing/), [Pydantic strict validation](https://docs.pydantic.dev/latest/concepts/strict_mode/), [SQLAlchemy asyncio](https://docs.sqlalchemy.org/en/20/orm/extensions/asyncio.html), [psycopg dialect](https://docs.sqlalchemy.org/en/20/dialects/postgresql.html), [Alembic](https://alembic.sqlalchemy.org/en/latest/tutorial.html), [Next.js](https://nextjs.org/docs/app/getting-started/installation), [Tailwind](https://tailwindcss.com/docs/installation/framework-guides/nextjs), [Compose startup ordering](https://docs.docker.com/compose/how-tos/startup-order/), [uv locking](https://docs.astral.sh/uv/concepts/projects/sync/).

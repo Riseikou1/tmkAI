@@ -4,7 +4,7 @@
 | --- | --- | --- |
 | M0 | Project definition and architecture decisions | Documented |
 | M1 | Core foundation, provider abstraction, basic agent execution | Implemented; native verification passed |
-| M2 | Complete provider support and local inference | Planned |
+| M2 | Universal inference gateway, runtime settings, and execution telemetry | Implemented. See [M02 verification](milestones/M02.md). |
 | M3 | Durable task execution and approval workflows | Planned |
 | M4 | Persistent personal memory and context engineering | Planned |
 | M5 | External integrations and MCP | Planned |
@@ -17,7 +17,7 @@
 
 - **M0:** Define the modular monolith, common inference interface, execution policy, persistence and security principles.
 - **M1:** Local single-user development setup, deterministic mock and OpenAI BYOK, bounded tool execution, audit records, migrations, conversation workstation and offline tests.
-- **M2:** Add Anthropic Claude, Google Gemini and actual local Qwen3.5 4B inference through Ollama. Validate provider-specific capabilities through the common contract.
+- **M2:** Support mock, OpenAI, Anthropic Claude, Google Gemini, and Ollama in the shared runtime. Add persistent non-secret preferences, in-memory BYOK settings, execution telemetry, and offline provider conformance. Track live verification separately.
 - **M3:** Durable jobs, deterministic workflows, resumable execution, idempotency, task planning and explicit approvals. Evaluate specialized agents where useful.
 - **M4:** Improve context selection and persistent personal memory with provenance and user controls.
 - **M5:** Connect least-privilege external applications and MCP tools with validated schemas and auditable access.

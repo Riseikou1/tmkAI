@@ -5,9 +5,18 @@ import re
 from typing import Any
 
 import openai
-from jsonschema import Draft202012Validator, ValidationError
 from openai import AsyncOpenAI
+from pydantic import ValidationError
 
+from tmk_core.adapter_support import (
+    check_request,
+    complete_response,
+    connection_error,
+    incomplete,
+    malformed,
+    status_error,
+    usage_counts,
+)
 from tmk_core.inference import (
     Capabilities,
     Message,
@@ -15,21 +24,23 @@ from tmk_core.inference import (
     Response,
     ToolCall,
     ToolDefinition,
-    Usage,
 )
 
 # Explicitly verified model families. Unknown models are not advertised as tool-capable.
 OPENAI_CAPABILITIES = {
-    model: Capabilities(tools=True, structured_outputs=True)
-    for model in (
-        "gpt-5.4-mini",
-        "gpt-6-luna",
-        "gpt-4.1",
-        "gpt-4.1-mini",
-        "gpt-4.1-nano",
-        "gpt-4o",
-        "gpt-4o-mini",
+    model: Capabilities(
+        tools=True, structured_outputs=True, vision=True, streaming=True, context_window=context
     )
+    for model, context in {
+        "gpt-5.4-mini": 400_000,
+        "gpt-5.4-mini-2026-03-17": 400_000,
+        "gpt-6-luna": 1_050_000,
+        "gpt-4.1": 1_047_576,
+        "gpt-4.1-mini": 1_047_576,
+        "gpt-4.1-nano": 1_047_576,
+        "gpt-4o": 128_000,
+        "gpt-4o-mini": 128_000,
+    }.items()
 }
 
 
@@ -45,8 +56,7 @@ class MockProvider:
         *,
         output_schema: dict[str, Any] | None = None,
     ) -> Response:
-        if output_schema is not None:
-            raise ProviderError("unsupported", "Mock inference does not support structured output.")
+        check_request(self.capabilities, tools, output_schema)
         last = messages[-1]
         if last.role == "tool" and last.result:
             result = last.result
@@ -111,7 +121,25 @@ class OpenAIProvider:
     def __init__(self, model: str, api_key: str, timeout: float, client: AsyncOpenAI | None = None):
         self.model = model
         self.capabilities = OPENAI_CAPABILITIES.get(model, Capabilities())
-        self.client = client or AsyncOpenAI(api_key=api_key, timeout=timeout, max_retries=0)
+        self.client = client or AsyncOpenAI(
+            api_key=api_key, base_url="https://api.openai.com/v1", timeout=timeout, max_retries=0
+        )
+
+    async def _request(self, operation, **kwargs):
+        try:
+            return await operation(**kwargs)
+        except openai.APITimeoutError:
+            raise ProviderError("provider_timeout", "The model request timed out.") from None
+        except openai.APIConnectionError:
+            raise connection_error("OpenAI") from None
+        except openai.APIStatusError as exc:
+            raise status_error(exc.status_code, "OpenAI") from None
+        except (openai.APIError, ValueError, ValidationError, TypeError):
+            raise malformed() from None
+
+    async def check(self):
+        await self._request(self.client.models.retrieve, model=self.model)
+        return self.capabilities
 
     async def complete(
         self,
@@ -120,8 +148,7 @@ class OpenAIProvider:
         *,
         output_schema: dict[str, Any] | None = None,
     ) -> Response:
-        if output_schema is not None and not self.capabilities.structured_outputs:
-            raise ProviderError("unsupported", "Structured output is unavailable for this model.")
+        check_request(self.capabilities, tools, output_schema, combine=True)
         items: list[Any] = []
         instructions: list[str] = []
         for message in messages:
@@ -152,7 +179,7 @@ class OpenAIProvider:
                     for call in message.calls
                 )
         options: dict[str, Any] = {}
-        if self.model in {"gpt-5.4-mini", "gpt-6-luna"}:
+        if self.model.startswith("gpt-5.4-mini") or self.model == "gpt-6-luna":
             options["reasoning"] = {"effort": "none"}
         if tools and self.capabilities.tools:
             options["tools"] = [
@@ -165,7 +192,7 @@ class OpenAIProvider:
                 }
                 for t in tools
             ]
-            options["parallel_tool_calls"] = False
+
         if output_schema is not None:
             options["text"] = {
                 "format": {
@@ -175,33 +202,40 @@ class OpenAIProvider:
                     "strict": True,
                 }
             }
+        result = await self._request(
+            self.client.responses.create,
+            model=self.model,
+            input=items,
+            instructions="\n".join(instructions) or None,
+            store=False,
+            include=["reasoning.encrypted_content"],
+            max_output_tokens=2048,
+            **options,
+        )
         try:
-            result = await self.client.responses.create(
-                model=self.model,
-                input=items,
-                instructions="\n".join(instructions) or None,
-                store=False,
-                max_output_tokens=2048,
-                **options,
-            )
-        except openai.APITimeoutError as exc:
-            raise ProviderError("provider_timeout", "The model request timed out.") from exc
-        except openai.AuthenticationError as exc:
-            raise ProviderError("provider_auth", "OpenAI authentication failed.") from exc
-        except openai.RateLimitError as exc:
-            raise ProviderError("provider_rate_limit", "OpenAI rate limit reached.") from exc
-        except openai.APIError as exc:
-            raise ProviderError(
-                "provider_failure", "OpenAI could not complete the request."
-            ) from exc
+            return self._response(result, output_schema)
+        except (AttributeError, TypeError, ValueError):
+            raise malformed() from None
 
+    @staticmethod
+    def _response(result, output_schema):
         usage = (
-            Usage(input_tokens=result.usage.input_tokens, output_tokens=result.usage.output_tokens)
+            usage_counts(
+                getattr(result.usage, "input_tokens", None),
+                getattr(result.usage, "output_tokens", None),
+            )
             if result.usage
             else None
         )
+        if result.status == "failed":
+            code = getattr(getattr(result, "error", None), "code", None)
+            if code in {"rate_limit_exceeded", "insufficient_quota"}:
+                raise ProviderError("provider_rate_limit", "OpenAI rate limit reached.", usage)
+            raise ProviderError("provider_failure", "OpenAI could not complete the request.", usage)
+        if result.status in {"incomplete", "in_progress", "queued", "cancelled"}:
+            raise incomplete(usage)
         if result.status != "completed":
-            raise ProviderError("incomplete_response", "The model response was incomplete.", usage)
+            raise malformed(usage)
         calls = [
             ToolCall(id=item.call_id, name=item.name, arguments=item.arguments)
             for item in result.output
@@ -223,16 +257,7 @@ class OpenAIProvider:
             calls=[] if refusal else calls,
             adapter_state=[item.model_dump(exclude_none=True) for item in result.output],
         )
-        structured = None
-        if output_schema is not None and not calls and not refusal:
-            try:
-                structured = json.loads(message.content)
-                Draft202012Validator(output_schema).validate(structured)
-            except (ValueError, ValidationError) as exc:
-                raise ProviderError(
-                    "invalid_output", "Model output failed schema validation.", usage
-                ) from exc
-        return Response(message=message, usage=usage, structured=structured, refusal=refusal)
+        return complete_response(message, usage, output_schema, refusal)
 
     async def close(self):
         await self.client.close()

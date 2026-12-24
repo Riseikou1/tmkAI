@@ -2,7 +2,7 @@
 
 from typing import Any, Literal, Protocol
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class ToolCall(BaseModel):
@@ -33,13 +33,19 @@ class ToolDefinition(BaseModel):
 
 
 class Capabilities(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    text: bool = True
     tools: bool = False
     structured_outputs: bool = False
+    vision: bool = False
+    streaming: bool = False
+    context_window: int | None = Field(default=None, gt=0)
 
 
 class Usage(BaseModel):
-    input_tokens: int = Field(ge=0)
-    output_tokens: int = Field(ge=0)
+    input_tokens: int | None = Field(default=None, ge=0, strict=True)
+    output_tokens: int | None = Field(default=None, ge=0, strict=True)
 
 
 class Response(BaseModel):
