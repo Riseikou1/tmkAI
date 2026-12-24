@@ -2,16 +2,18 @@
 
 import asyncio
 from datetime import UTC, datetime
+from time import perf_counter
 from uuid import UUID
 
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from tmk_core.inference import Message as CoreMessage
-from tmk_core.inference import ToolCall, ToolResult, Usage
-from tmk_core.runtime import Agent, RunError
-from tmk_core.tools import ToolContext
+from tmk_core.inference import ProviderError, ToolCall, ToolResult, Usage
+from tmk_core.runtime import Agent, RunError, elapsed_ms
+from tmk_core.tools import ToolContext, default_registry
 
 from tmk_api.db import LOCAL_USER_ID
+from tmk_api.inference_settings import InferenceSettings
 from tmk_api.models import (
     AgentRun,
     AppSetting,
@@ -34,14 +36,15 @@ class ConversationBusy(Exception):
 
 
 class Service:
-    def __init__(self, sessions, agent: Agent):
+    def __init__(self, sessions, inference: InferenceSettings):
         self.sessions = sessions
-        self.agent = agent
+        self.inference = inference
+        self.registry = default_registry()
         self.owner = LOCAL_USER_ID
 
     async def initialize(self):
         async with self.sessions.begin() as session:
-            # Single API process in M1. A restart interrupts prior unfinished runs.
+            # Single API process. A restart interrupts prior unfinished runs.
             now = datetime.now(UTC)
             await session.execute(
                 update(ToolExecution)
@@ -60,14 +63,16 @@ class Service:
             )
             setting = await session.scalar(
                 select(AppSetting).where(
-                    AppSetting.owner_id == self.owner, AppSetting.key == "inference"
+                    AppSetting.owner_id == self.owner, AppSetting.key == "inference_v2"
                 )
             )
-            value = {"provider": self.agent.provider.name, "model": self.agent.provider.model}
             if setting:
-                setting.value = value
-            else:
-                session.add(AppSetting(owner_id=self.owner, key="inference", value=value))
+                self.inference.restore(setting.value)
+            await session.execute(
+                update(ModelUsage)
+                .where(ModelUsage.owner_id == self.owner, ModelUsage.status == "running")
+                .values(status="interrupted", finished_at=now, error_code="interrupted")
+            )
 
     async def create(self):
         async with self.sessions.begin() as session:
@@ -123,7 +128,17 @@ class Service:
                     .order_by(ToolExecution.sequence)
                 )
             )
-            return conversation, messages, runs, tools
+            requests = list(
+                await session.scalars(
+                    select(ModelUsage)
+                    .where(
+                        ModelUsage.run_id.in_([run.id for run in runs]),
+                        ModelUsage.owner_id == self.owner,
+                    )
+                    .order_by(ModelUsage.step)
+                )
+            )
+            return conversation, messages, runs, tools, requests
 
     async def read_notes(self, owner_id: UUID):
         async with self.sessions() as session:
@@ -136,7 +151,13 @@ class Service:
             return [{"title": note.title, "body": note.body[:4000]} for note in notes]
 
     async def send(self, conversation_id: UUID, content: str):
-        content = self.agent.redactor.text(content)
+        selection = self.inference.selection()
+        definition = self.inference.gateway.definition(selection.provider)
+        limits = self.inference.settings.limits(local=definition.mode == "local")
+        redact = self.inference.redactor(selection.api_key)
+        content = redact.text(content)
+        started = perf_counter()
+        run_id = None
         try:
             async with self.sessions.begin() as session:
                 conversation = await session.scalar(
@@ -148,7 +169,9 @@ class Service:
                     raise MissingConversation
                 active = await session.scalar(
                     select(AgentRun.id).where(
-                        AgentRun.conversation_id == conversation_id, AgentRun.status == "running"
+                        AgentRun.conversation_id == conversation_id,
+                        AgentRun.status == "running",
+                        AgentRun.owner_id == self.owner,
                     )
                 )
                 if active:
@@ -167,12 +190,13 @@ class Service:
                 run = AgentRun(
                     owner_id=self.owner,
                     conversation_id=conversation_id,
-                    provider=self.agent.provider.name,
-                    model=self.agent.provider.model,
+                    provider=selection.provider,
+                    model=selection.model,
                     status="running",
                 )
                 session.add(run)
                 await session.flush()
+                run_id = run.id
                 session.add(
                     Message(
                         owner_id=self.owner,
@@ -189,40 +213,74 @@ class Service:
             if getattr(exc.orig, "sqlstate", None) == "23505":
                 raise ConversationBusy from exc
             raise
+        except asyncio.CancelledError:
+            if run_id is not None:
+                await self.finish(
+                    run_id,
+                    conversation_id,
+                    elapsed_ms(started),
+                    error_code="interrupted",
+                    error_message="Execution was cancelled.",
+                )
+            raise
 
-        history = [CoreMessage(role=m.role, content=m.content) for m in reversed(previous)]
+        history = [
+            CoreMessage(role=m.role, content=redact.text(m.content)) for m in reversed(previous)
+        ]
         history.append(CoreMessage(role="user", content=content))
         observer = Audit(self.sessions, self.owner, run.id)
         context = ToolContext(self.owner, LOCAL_PERMISSIONS, self.read_notes)
+        answer, error_code, error_message = None, None, None
         try:
-            answer = await self.agent.run(history, context, observer)
-        except RunError as exc:
-            await self.finish(run.id, conversation_id, error_code=exc.code, error_message=str(exc))
+            # A settings save may have committed while this run was being persisted.
+            temporary = selection != self.inference.selection()
+            async with self.inference.gateway.lease(selection, temporary=temporary) as provider:
+                provider = await self.inference.gateway.prepare(provider, limits.provider_timeout)
+                answer = await Agent(provider, self.registry, limits, redact).run(
+                    history, context, observer
+                )
+        except (ProviderError, RunError) as exc:
+            error_code, error_message = exc.code, redact.text(str(exc))
         except asyncio.CancelledError:
-            await self.finish(
-                run.id,
-                conversation_id,
-                error_code="interrupted",
-                error_message="Execution was cancelled.",
-            )
+            error_code, error_message = "interrupted", "Execution was cancelled."
             raise
         except Exception:
-            await self.finish(
-                run.id,
-                conversation_id,
-                error_code="internal_error",
-                error_message="Execution failed unexpectedly.",
+            error_code, error_message = "internal_error", "Execution failed unexpectedly."
+        finally:
+            finish = asyncio.create_task(
+                self.finish(
+                    run.id,
+                    conversation_id,
+                    elapsed_ms(started),
+                    answer=answer,
+                    error_code=error_code,
+                    error_message=error_message,
+                )
             )
-        else:
-            await self.finish(run.id, conversation_id, answer=answer)
+            try:
+                await asyncio.shield(finish)
+            except asyncio.CancelledError:
+                await finish
+                raise
         return run.id
 
     async def finish(
-        self, run_id, conversation_id, *, answer=None, error_code=None, error_message=None
+        self,
+        run_id,
+        conversation_id,
+        duration_ms,
+        *,
+        answer=None,
+        error_code=None,
+        error_message=None,
     ):
         async with self.sessions.begin() as session:
             now = datetime.now(UTC)
-            run = await session.get(AgentRun, run_id)
+            run = await session.scalar(
+                select(AgentRun).where(AgentRun.id == run_id, AgentRun.owner_id == self.owner)
+            )
+            if run is None:
+                return
             run.status = (
                 "completed"
                 if answer is not None
@@ -231,12 +289,28 @@ class Service:
                 else "failed"
             )
             run.error_code = error_code
-            run.error_message = self.agent.redactor.text(error_message) if error_message else None
+            run.error_message = error_message
+            run.duration_ms = duration_ms
             run.finished_at = now
             await session.execute(
                 update(ToolExecution)
-                .where(ToolExecution.run_id == run_id, ToolExecution.status == "running")
+                .where(
+                    ToolExecution.owner_id == self.owner,
+                    ToolExecution.run_id == run_id,
+                    ToolExecution.status == "running",
+                )
                 .values(status="interrupted", finished_at=now)
+            )
+            await session.execute(
+                update(ModelUsage)
+                .where(
+                    ModelUsage.owner_id == self.owner,
+                    ModelUsage.run_id == run_id,
+                    ModelUsage.status == "running",
+                )
+                .values(
+                    status="interrupted", error_code=error_code or "interrupted", finished_at=now
+                )
             )
             if answer is not None:
                 session.add(
@@ -261,15 +335,34 @@ class Audit:
         self.owner = owner
         self.run_id = run_id
 
-    async def usage(self, step: int, usage: Usage | None):
+    async def model_started(self, step: int):
         async with self.sessions.begin() as session:
             session.add(
-                ModelUsage(
-                    owner_id=self.owner,
-                    run_id=self.run_id,
-                    step=step,
+                ModelUsage(owner_id=self.owner, run_id=self.run_id, step=step, status="running")
+            )
+
+    async def model_finished(
+        self, step: int, usage: Usage | None, latency_ms: int, error_code: str | None
+    ):
+        async with self.sessions.begin() as session:
+            await session.execute(
+                update(ModelUsage)
+                .where(
+                    ModelUsage.owner_id == self.owner,
+                    ModelUsage.run_id == self.run_id,
+                    ModelUsage.step == step,
+                )
+                .values(
+                    status="interrupted"
+                    if error_code == "interrupted"
+                    else "completed"
+                    if error_code in (None, "refused")
+                    else "failed",
                     input_tokens=usage.input_tokens if usage else None,
                     output_tokens=usage.output_tokens if usage else None,
+                    latency_ms=latency_ms,
+                    error_code=error_code,
+                    finished_at=datetime.now(UTC),
                 )
             )
 
@@ -296,7 +389,11 @@ class Audit:
         async with self.sessions.begin() as session:
             await session.execute(
                 update(ToolExecution)
-                .where(ToolExecution.run_id == self.run_id, ToolExecution.sequence == sequence)
+                .where(
+                    ToolExecution.owner_id == self.owner,
+                    ToolExecution.run_id == self.run_id,
+                    ToolExecution.sequence == sequence,
+                )
                 .values(
                     status="completed" if result.ok else "rejected" if rejected else "failed",
                     result=result.data,

@@ -18,4 +18,4 @@ def database(settings: Settings):
 async def ready(engine):
     async with engine.connect() as connection:
         version = await connection.scalar(text("SELECT version_num FROM alembic_version"))
-        return version == "0001"
+        return version == "0002"

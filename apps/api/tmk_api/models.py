@@ -47,6 +47,7 @@ class AgentRun(Record, Base):
     provider: Mapped[str] = mapped_column(String(30))
     model: Mapped[str] = mapped_column(String(150))
     status: Mapped[str] = mapped_column(String(20))
+    duration_ms: Mapped[int | None]
     error_code: Mapped[str | None] = mapped_column(String(50))
     error_message: Mapped[str | None] = mapped_column(Text)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -59,6 +60,7 @@ class AgentRun(Record, Base):
         UniqueConstraint("id", "owner_id"),
         UniqueConstraint("id", "conversation_id", "owner_id"),
         CheckConstraint("status IN ('running','completed','failed','interrupted')"),
+        CheckConstraint("duration_ms >= 0", name="ck_agent_runs_duration_ms"),
         Index(
             "ix_one_active_run",
             "conversation_id",
@@ -120,6 +122,10 @@ class ModelUsage(Record, Base):
     step: Mapped[int]
     input_tokens: Mapped[int | None]
     output_tokens: Mapped[int | None]
+    latency_ms: Mapped[int | None]
+    status: Mapped[str | None] = mapped_column(String(20))
+    error_code: Mapped[str | None] = mapped_column(String(50))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     __table_args__ = (
         ForeignKeyConstraint(
             ["run_id", "owner_id"], ["agent_runs.id", "agent_runs.owner_id"], ondelete="CASCADE"
@@ -127,6 +133,11 @@ class ModelUsage(Record, Base):
         UniqueConstraint("run_id", "step"),
         CheckConstraint("step > 0"),
         CheckConstraint("input_tokens >= 0 AND output_tokens >= 0"),
+        CheckConstraint("latency_ms >= 0", name="ck_model_usage_latency_ms"),
+        CheckConstraint(
+            "status IN ('running','completed','failed','interrupted')",
+            name="ck_model_usage_status",
+        ),
     )
 
 
