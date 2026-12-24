@@ -8,20 +8,22 @@ A self-hostable personal intelligence system built around persistent context, mo
 
 ## Quick start with Docker Compose
 
-Prerequisites: Docker Engine or Docker Desktop and the Compose v2 plugin.
+Use Docker Engine or Docker Desktop with Compose v2 and Buildx. Verify both plugins with `docker compose version` and `docker buildx version`. On Ubuntu with the distribution's `docker.io` package, the plugin packages are `docker-compose-v2` and `docker-buildx`.
 
 ```bash
-cp .env.example .env
+test -f .env || cp .env.example .env
 docker compose up --build
 ```
 
 Open [http://localhost:3000](http://localhost:3000). The API runs at [http://127.0.0.1:8000](http://127.0.0.1:8000), with [health](http://127.0.0.1:8000/health), [readiness](http://127.0.0.1:8000/ready) and [API documentation](http://127.0.0.1:8000/docs). PostgreSQL is published only on the loopback interface. The API applies Alembic migrations before starting. The database volume retains conversations across container restarts.
 
+If a local PostgreSQL server already uses port 5432, run `TMKAI_DB_PORT=5433 docker compose up --build` or set `TMKAI_DB_PORT=5433` in `.env`. Use the selected port when connecting from the host. The API connects to PostgreSQL on port 5432 inside the Compose network.
+
 To use a clean shutdown, run `docker compose down`. The named database volume is retained.
 
 ## Native development
 
-Prerequisites: Python 3.12, [uv](https://docs.astral.sh/uv/getting-started/installation/) 0.12.20 or compatible, Node.js 22, npm, and PostgreSQL 16.
+Prerequisites: Python 3.12, [uv](https://docs.astral.sh/uv/getting-started/installation/) 0.12.20 or compatible, Make, Node.js 22, npm, and PostgreSQL 16.
 
 Start a PostgreSQL server using your preferred local installation. Create a database named `tmkai` and a development role named `tmkai` (or set a different `DATABASE_URL` in `.env`). For an existing local PostgreSQL administrator account:
 
@@ -36,8 +38,10 @@ From the repository root:
 cp .env.example .env
 uv sync --locked
 uv run alembic upgrade head
-PYTHONPATH=apps/api:packages/core uv run uvicorn tmk_api.main:create_app --factory --host 127.0.0.1 --port 8000
+make api
 ```
+
+After the initial setup, run `make api` from the repository root each time you want to start the API.
 
 In a second terminal:
 
@@ -46,6 +50,8 @@ cd apps/web
 npm ci
 npm run dev
 ```
+
+The frontend dev server polls for file changes once per second to avoid Watchpack `ENOSPC` errors when Linux runs out of inotify watches. To use native watchers when the system has capacity, run `WATCHPACK_POLLING=false npm run dev`.
 
 Open [http://localhost:3000](http://localhost:3000). If ports are already in use, adjust the local server ports, `FRONTEND_ORIGINS`, and the frontend's build-time `NEXT_PUBLIC_API_URL` consistently. The API credentials belong only in the server environment. The browser needs only the public API URL.
 
