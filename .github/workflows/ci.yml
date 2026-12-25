@@ -114,6 +114,52 @@ jobs:
           assert (settings["provider"], settings["model"]) == ("ollama", "qwen3.5:4b")
           assert detail["runs"][0]["tools"][0]["result"]["value"] == 168
           PY
+      - name: Verify durable tasks and approval consumption
+        run: |
+          python3 - <<'PY'
+          import json
+          import time
+          import urllib.request
+          from uuid import uuid4
+
+          base = "http://127.0.0.1:8000/api"
+          def call(path, body=None, key=None):
+              payload = json.dumps(body).encode() if body is not None else None
+              headers = {"Content-Type": "application/json"}
+              if key:
+                  headers["Idempotency-Key"] = key
+              request = urllib.request.Request(base + path, data=payload, headers=headers)
+              with urllib.request.urlopen(request, timeout=5) as response:
+                  if path == "/tasks" and payload:
+                      assert response.status == 202
+                  return json.load(response)
+
+          def wait_for(task_id, status):
+              for _ in range(60):
+                  detail = call(f"/tasks/{task_id}")
+                  if detail["task"]["status"] == status:
+                      return detail
+                  time.sleep(0.25)
+              raise RuntimeError(f"Task did not reach {status}: {detail['task']['status']}")
+
+          call("/settings", {"provider": "mock", "model": "mock-v1"})
+          objective = "Read my notes, summarize the important information, and save the summary as a new note."
+          body, key = {"objective": objective}, str(uuid4())
+          task_id = call("/tasks", body, key)["id"]
+          assert call("/tasks", body, key)["id"] == task_id
+          pending = wait_for(task_id, "awaiting_approval")
+          assert pending["task"]["completed_steps"] == 2
+          approval, = call("/approvals?status=pending")
+          assert "Example note" in approval["arguments"]["body"]
+          assert approval["task_id"] == task_id
+          path = f"/tasks/{task_id}/approvals/{approval['id']}"
+          for _ in range(2):
+              call(path, {"decision": "approved"})
+          done = wait_for(task_id, "completed")
+          assert done["task"]["completed_steps"] == 4
+          assert done["task"]["result"]["result"]["id"] == approval["id"]
+          assert sum(a["step_id"] == "save" for a in done["attempts"]) == 1
+          PY
       - if: failure()
         run: docker compose logs
       - if: always()

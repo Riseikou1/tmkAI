@@ -2,7 +2,7 @@
 
 ## Intent and boundary
 
-tmkAI aims to become a self-hostable personal intelligence platform with persistent context, an orchestrator, predictable workflows, agentic planning, integrations, and proactive responsibilities. The modular monolith uses a bounded agent harness and a shared inference gateway. Models can request registered read-only tools through the same permission and audit path.
+tmkAI aims to become a self-hostable personal intelligence platform with persistent context, an orchestrator, predictable workflows, agentic planning, integrations, and proactive responsibilities. The modular monolith uses a bounded agent harness and a shared inference gateway. Chat and durable workflows share the same tool registry implementation. Durable workflows add a local approval gate for note creation.
 
 ## Components
 
@@ -10,6 +10,12 @@ tmkAI aims to become a self-hostable personal intelligence platform with persist
 flowchart LR
     B[Next.js workstation] -->|HTTP JSON| A[FastAPI transport]
     A --> S[Conversation service]
+    A --> TS[Task application service]
+    TS --> D
+    W[Managed async task worker] --> D
+    W --> X[Planner and sequential executor]
+    X --> G
+    X --> T
     S --> D[(PostgreSQL)]
     S --> R[Bounded agent]
     S --> G[Inference settings and gateway]
@@ -63,7 +69,7 @@ References include [OpenAI function calling](https://developers.openai.com/api/d
 7. Continue until the provider returns a final response or the run reaches a budget or unrecoverable error.
 8. Persist final assistant text, run duration, and terminal status together. A disconnected HTTP client cancels its active execution. Cancellation or a later startup marks unfinished attempts interrupted.
 
-Transaction boundaries are short. No database transaction is held open during model calls. A PostgreSQL partial unique index independently enforces one active run per conversation. The service is single-process, so startup interruption handling assumes one API worker. Durable leasing, retries, resumable planning, deterministic workflow routing and specialized agents follow in later milestones.
+Transaction boundaries are short. No database transaction is held open during model calls. A PostgreSQL partial unique index independently enforces one active run per conversation. The service is single-process, so startup interruption handling assumes one API worker. Durable tasks use the separate task worker described below.
 
 ### Defaults
 
@@ -104,13 +110,42 @@ The persisted inference preference uses an owner-scoped settings key for the act
 
 `agent_runs` stores the selected provider and model, terminal status, normalized error code, and elapsed execution milliseconds. `model_usage` stores one started attempt per run step, with completion status, elapsed request time, finish time, normalized error, and independently nullable token counts. Request timing measures the local wall time spent awaiting the adapter. Total execution time includes the database setup, local preflight if applicable, model calls, and tools through entry into the final persistence transaction. Both use a monotonic clock. Tool totals count recorded attempts, including rejections. The API returns individual requests and aggregates only metrics that are known for every attempt. Older records and restart-interrupted attempts can have missing measurements. The workstation displays unavailable values as a dash.
 
+## Durable tasks
+
+The HTTP service commits a task and returns its ID immediately. It provides owner-scoped list, detail, plan, events, pause, resume, cancel, retry and approval operations. The optional creation idempotency key is unique per owner. The same key and validated payload return the existing task. A different payload with the same key returns HTTP 409. Tasks can retain a source conversation link. The objective is the explicit submitted text.
+
+The lifecycle has pending, planning, queued, running, awaiting approval, paused, blocked, completed, failed and cancelled states. The core state machine configures legal transitions. The API records a stop request on an active task. The worker acknowledges it and records the interrupted attempt after cancellation of in-flight work or detection of an expired lease. An action already committed before a stop request remains in the output history. Terminal tasks remain immutable. Eligible manual retries create linked successor tasks.
+
+`tasks` stores status, the immutable inference selection, limits, plan version, progress and queue lease. `task_attempts` stores inputs, the dependency IDs confirmed at attempt start, outcomes, timing and usage. `task_approvals` records actions and decisions. `task_events` records the ordered history. Owner-scoped composite references and unique indexes enforce consistency. Worker claims use row locks and skip existing locks. Checkpoints are fenced by a per-claim token and lease expiry.
+
+The planner can use structured inference outputs when the adapter advertises support. Every plan is validated locally against the workflow contract and shared registry. The worker runs one dependency-ready step per lease, with committed outputs as input. Model steps have no direct tool calls. Assembly selects recorded outputs. The limit table below applies to durable tasks independently of the chat agent loop.
+
+| Durable task budget | Default |
+| --- | --- |
+| Planning attempts | 2 |
+| Plan steps | 12 |
+| Model attempts, including planning | 10 |
+| Tool attempts | 12 |
+| Attempts per workflow step | 3 |
+| Step timeout | 20 s, subject to active budget and configured provider or tool caps |
+| Total active execution | 120 s across claims, excluding queue, backoff and approval waits |
+| Output bound | 160,000 UTF-8 JSON bytes per step, with narrower bounds for plans, inference text and notes |
+| Backoff | 0.5 s base, 8 s cap, up to 25% added jitter |
+| Worker | 2 slots, 15 s leases, 0.25 s idle polling via `TASK_WORKERS`, `TASK_LEASE_SECONDS`, `TASK_POLL_SECONDS` |
+
+The task registry adds `search_notes` and `get_note`, both owner-scoped read operations, and `create_note`. Search matches a literal title or body substring and returns at most 20 results. A local mutation awaits exact, version-bound approval. The note, approval consumption and step checkpoint commit in one transaction. Attempts against unapproved or altered action inputs cannot produce a note.
+
+Task telemetry includes persisted queue wait per claim, planning and step latency, model/tool attempts, token counts where reported, retry scheduling, approval waiting time, worker recovery and error categories. The API exposes timestamps for wall-clock lifecycle duration and the task’s active budget used. For abandoned work, budget accounting charges the time from claim through lease expiry. That interval is distinct from measured step latency. A crash leaves unmeasured request latency and usage unknown. The workstation polls the API and renders persisted state, including actual completed step counts.
+
+See [ADR 0007](decisions/0007-postgresql-task-queue.md), [ADR 0008](decisions/0008-task-checkpoints-and-approvals.md), and [ADR 0009](decisions/0009-task-credential-recovery.md) for delivery limits, approvals and credential resolution.
+
 ## Security boundary
 
 - Local development services bind loopback on the host. CORS and origin checking limit browser access to configured local origins, and trusted host validation restricts API host names. The API has no authentication. Anyone with local network/process access to those interfaces may act as the fixed local user.
-- Registered tools implement least privilege. A model may suggest an action; the deterministic policy controls execution. Mutating tools are denied even if a permission is present.
+- Registered tools implement least privilege. Chat has read-only permissions. The task policy admits a scoped local note mutation only with a matching persisted human approval.
 - Every provider output and tool result is untrusted. Structured validation, finite budgets and allowlisting constrain execution. React renders messages as text.
 - Credentials reside in server environment variables or in process memory for the single local profile. Settings responses expose the credential source. Current configured secrets and common key patterns are redacted from messages, tool arguments and outputs, and error details. SQLAlchemy hides bound parameter values. BYOK clients use fixed official endpoints.
-- Tool arguments, results and conversation messages are plaintext in the local database. Cloud BYOK sends conversation context and tool results to the selected provider. Ollama traffic is restricted to local endpoint forms and uses no proxy or redirect. Authentication, encryption at rest, scoped approval, retention controls, robust request rate limits and full threat modeling are future work.
+- Tool arguments, results and conversation messages are plaintext in the local database. Cloud BYOK sends conversation context and tool results to the selected provider. Ollama traffic is restricted to local endpoint forms and uses no proxy or redirect. Authentication, encryption at rest, retention controls, robust request rate limits and full threat modeling are future work.
 - No model-selected shell, browser, arbitrary network or code execution interface is registered.
 
 ## Dependency and development decisions

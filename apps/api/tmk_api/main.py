@@ -12,11 +12,19 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from tmk_core.gateway import DEFAULT_PROVIDERS, Gateway
 from tmk_core.inference import ProviderError
+from tmk_core.tools import workflow_registry
+from tmk_core.workflow import WorkflowError
 
 from tmk_api.config import Settings
-from tmk_api.db import database, ready
+from tmk_api.db import LOCAL_USER_ID, database, ready
 from tmk_api.inference_settings import InferenceSettings, PreferenceInput
 from tmk_api.service import ConversationBusy, MissingConversation, Service
+from tmk_api.tasks.credentials import TaskCredentials
+from tmk_api.tasks.execution import Executor
+from tmk_api.tasks.routes import error_status, routes
+from tmk_api.tasks.service import TaskService
+from tmk_api.tasks.store import TaskConflict, TaskMissing, TaskStore
+from tmk_api.tasks.worker import Worker
 
 
 class Input(BaseModel):
@@ -128,6 +136,12 @@ def create_app(settings: Settings | None = None, provider=None, *, gateway: Gate
     inference = InferenceSettings(settings, gateway)
     engine, sessions = database(settings)
     service = Service(sessions, inference)
+    task_store = TaskStore(sessions, settings.task_lease_seconds)
+    executor = Executor(
+        task_store, TaskCredentials(inference), workflow_registry(), service.read_notes
+    )
+    worker = Worker(task_store, executor, settings.task_workers, settings.task_poll_seconds)
+    task_service = TaskService(executor, LOCAL_USER_ID)
     origins = [origin.strip() for origin in settings.frontend_origins.split(",") if origin.strip()]
 
     @asynccontextmanager
@@ -141,7 +155,8 @@ def create_app(settings: Settings | None = None, provider=None, *, gateway: Gate
                 raise RuntimeError(
                     "Database initialization failed. Check migrations and configuration."
                 ) from None
-            yield
+            async with worker.lifespan():
+                yield
         finally:
             await engine.dispose()
             await gateway.close()
@@ -154,7 +169,8 @@ def create_app(settings: Settings | None = None, provider=None, *, gateway: Gate
         CORSMiddleware,
         allow_origins=origins,
         allow_methods=["GET", "POST"],
-        allow_headers=["Content-Type"],
+        allow_headers=["Content-Type", "Idempotency-Key"],
+        expose_headers=["Location"],
     )
 
     @app.middleware("http")
@@ -171,6 +187,15 @@ def create_app(settings: Settings | None = None, provider=None, *, gateway: Gate
             response = JSONResponse({"detail": "An application error occurred."}, status_code=500)
         response.headers["Cache-Control"] = "no-store"
         return response
+
+    app.include_router(routes(task_service))
+
+    @app.exception_handler(TaskMissing)
+    @app.exception_handler(TaskConflict)
+    @app.exception_handler(WorkflowError)
+    async def task_error(request, exc):
+        error = error_status(exc)
+        return JSONResponse({"detail": error.detail}, status_code=error.status_code)
 
     @app.exception_handler(MissingConversation)
     async def missing(request, exc):

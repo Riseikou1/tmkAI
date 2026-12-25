@@ -2,6 +2,7 @@ from alembic import context
 from sqlalchemy import create_engine
 from tmk_api.config import Settings
 from tmk_api.models import Base
+from tmk_api.tasks import models as task_models  # noqa: F401
 
 url = Settings().database_url.get_secret_value()
 

@@ -58,6 +58,26 @@ class MockProvider:
     ) -> Response:
         check_request(self.capabilities, tools, output_schema)
         last = messages[-1]
+        if messages[0].role == "system":
+            from tmk_core.workflow_fixtures import (
+                PLAN_REQUEST,
+                STEP_REQUEST,
+                mock_inference,
+                mock_plan,
+            )
+
+            if messages[0].content.startswith(PLAN_REQUEST + "\n"):
+                objective = json.loads(last.content)["objective"]
+                return Response(
+                    message=Message(
+                        role="assistant",
+                        content=json.dumps(mock_plan(objective)),
+                    )
+                )
+            if messages[0].content.startswith(STEP_REQUEST + "\n"):
+                return Response(
+                    message=Message(role="assistant", content=mock_inference(last.content))
+                )
         if last.role == "tool" and last.result:
             result = last.result
             if not result.ok:

@@ -1,0 +1,9 @@
+# ADR 0009 — Immutable task inference selection and credential recovery
+
+**Status:** Accepted for M3. Extends [ADR 0006](0006-runtime-inference-gateway.md).
+
+A durable task persists the provider, model, endpoint, credential source and an opaque generation identifier for a session credential. The identifier is a random UUID independent of the key bytes. It has no authorization value outside the active process. Cloud endpoints still come from the provider adapters. Changes to the active workstation provider, model or endpoint affect subsequent task submissions.
+
+For environment credentials, each runnable unit resolves the environment key for the pinned provider from startup configuration. For session credentials, a unit requires the current in-memory key to have the stored generation. Clearing or changing the key invalidates that generation. Process restart clears session keys and generations. A task with an unavailable binding enters `blocked` when it becomes runnable. An open approval remains in the inbox until the user decides it. After restoring a session key in Inference settings, the user must explicitly resume the blocked task to bind the restored credential. For an environment-backed task, restore the specified provider's environment key and restart the API before resuming it. The selected provider, model and endpoint are preserved in both cases.
+
+Process-local clients and credential contents stay in the gateway and memory. Tasks carry only the non-secret selection and validated visible input and output checkpoints. Provider SDK state, raw errors, session keys, and hidden reasoning are excluded. Inference still has the M2 no-automatic-fallback behavior. Known credentials and common key formats are redacted from recorded user and tool data. Provider metadata probes remain part of the same bounded step where the adapter requires them.

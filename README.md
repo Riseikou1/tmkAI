@@ -2,7 +2,7 @@
 
 A self-hostable personal intelligence system built around persistent context, model-independent inference, delegated tools and verifiable execution. The goal is a proactive operating layer across a person's digital life.
 
-**Current release: Milestone 2 inference gateway.** The local, single-user workstation supports persistent conversations, bounded read-only tools, and five inference providers. The default mock mode runs without API keys, external inference, or a GPU.
+**Current release: Milestone 3 durable tasks.** The local workstation supports persistent conversations, five inference providers, a PostgreSQL-backed task worker, and approval-gated note creation. Default mock mode runs without API keys, external inference, or a GPU.
 
 > Local development only. The application has no authentication and uses a fixed local profile. Keep services bound to localhost. Do not expose this setup to the public internet.
 
@@ -15,7 +15,7 @@ test -f .env || cp .env.example .env
 docker compose up --build
 ```
 
-Open [http://localhost:3000](http://localhost:3000). The API runs at [http://127.0.0.1:8000](http://127.0.0.1:8000), with [health](http://127.0.0.1:8000/health), [readiness](http://127.0.0.1:8000/ready) and [API documentation](http://127.0.0.1:8000/docs). PostgreSQL is published only on the loopback interface. The API applies Alembic migrations before starting. The database volume retains conversations across container restarts.
+Open [http://localhost:3000](http://localhost:3000). The API runs at [http://127.0.0.1:8000](http://127.0.0.1:8000), with [health](http://127.0.0.1:8000/health), [readiness](http://127.0.0.1:8000/ready) and [API documentation](http://127.0.0.1:8000/docs). PostgreSQL is published only on the loopback interface. The API applies Alembic migrations before starting. The database volume retains conversations, tasks, notes, and approvals across container restarts.
 
 If a local PostgreSQL server already uses port 5432, run `TMKAI_DB_PORT=5433 docker compose up --build` or set `TMKAI_DB_PORT=5433` in `.env`. Use the selected port when connecting from the host. The API connects to PostgreSQL on port 5432 inside the Compose network.
 
@@ -60,6 +60,18 @@ Open [http://localhost:3000](http://localhost:3000). If ports are already in use
 Create a conversation, then send **Calculate 24 * 7**. The mock provider requests the arithmetic tool, the registry validates and executes it, and the assistant returns the result. Expand tool activity to inspect arguments and results. Expand the provider and model label below a response to see run status, latency, request counts, and token usage where available. Try **What time is it?** and **Show my notes**. The migration seeds a clearly labeled example note for the local profile.
 
 The deterministic mock recognizes specific demonstration prompts. Its token usage is unknown and is stored as null. The conversation and execution audit are stored in PostgreSQL.
+
+## Run a durable task
+
+In **Tasks**, choose **New task** and **Try the notes workflow** in mock mode, or submit this objective from the chat composer using **Run as task**:
+
+> Read my notes, summarize the important information, and save the summary as a new note.
+
+The worker reads local notes and records a summary. In **Approval inbox**, inspect the exact proposed title and body. Reload or close the browser at this point and reopen the inbox. Approve the action to create one note, then return to the task to see its saved note ID, completed steps and execution history. Rejecting the action ends the task before the note is written.
+
+Use **Tasks** to find work by status or objective, and pause, resume or cancel eligible tasks. A transient failure eligible for manual retry opens a linked task that reuses completed checkpoints. Task submissions pin the existing provider, model and endpoint. If a task using a session key becomes blocked after restart, restore that key in **Inference settings** and then explicitly **Resume** the task. Cloud tasks send their objective and relevant workflow inputs to the selected provider and may incur usage charges, including eligible replay after an interruption.
+
+`POST /api/tasks` returns HTTP 202 with a task ID and a `Location` header. Supply an `Idempotency-Key` to safely repeat the same submission. The endpoint also accepts explicitly supplied plans for deterministic workflows. See the [API documentation](http://127.0.0.1:8000/docs), [architecture](docs/ARCHITECTURE.md) and [M3 verification](docs/milestones/M03.md).
 
 ## Configure inference
 
@@ -152,6 +164,7 @@ Python dependencies and transitive versions are locked in `uv.lock`. The web app
 
 - [Architecture](docs/ARCHITECTURE.md)
 - [Roadmap](docs/ROADMAP.md)
+- [Milestone 3 implementation and verification](docs/milestones/M03.md)
 - [Milestone 2 implementation and verification](docs/milestones/M02.md)
 - [Milestone 1 implementation and verification](docs/milestones/M01.md)
 - [Architecture decisions](docs/decisions/)

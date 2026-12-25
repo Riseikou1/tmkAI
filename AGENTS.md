@@ -14,9 +14,9 @@ Follow [the roadmap](docs/ROADMAP.md) and milestone acceptance criteria. M1 esta
 
 ## Safety and correctness
 
-All model inputs and outputs, notes, retrieved content and tool results are untrusted. Application-level permission checks govern every tool invocation. Validate arguments and outputs with strict schemas, use bounded execution, and persist audit records before returning results. The current allowlist permits only read-only operations. Never add unrestricted code execution, shell or network tools to M1.
+All model inputs and outputs, notes, retrieved content and tool results are untrusted. Application-level permission checks govern every tool invocation. Validate arguments and outputs with strict schemas, use bounded execution, and persist audit records before returning results. The chat allowlist permits read-only operations. Durable tasks can create one database-local note per exact, persisted approval. Keep unrestricted code execution, shell access, and arbitrary network tools outside the registry.
 
-Keep credentials in server-side environment variables. Never commit credentials, expose them in frontend settings, or record raw provider errors. Scope database queries and relationships to the owner. Maintain single-process semantics until durable task ownership and recovery are implemented.
+Keep credentials in server-side environment variables. Never commit credentials, expose them in frontend settings, or record raw provider errors. Scope database queries and relationships to the owner. Keep one API process until conversation execution and session credentials support independent processes. Durable task workers must use PostgreSQL claims, lease fencing, and committed checkpoints.
 
 ## Development
 

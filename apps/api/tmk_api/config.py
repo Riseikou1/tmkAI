@@ -22,6 +22,10 @@ class Settings(BaseSettings):
     ollama_timeout: float = Field(120, gt=0, le=600)
     ollama_execution_deadline: float = Field(240, gt=0, le=1200)
 
+    task_workers: int = Field(2, ge=1, le=8)
+    task_lease_seconds: float = Field(15, ge=1, le=120)
+    task_poll_seconds: float = Field(0.25, ge=0.05, le=10)
+
     def limits(self, *, local: bool = False) -> Limits:
         return Limits(
             self.max_steps,

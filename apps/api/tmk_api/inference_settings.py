@@ -4,6 +4,7 @@ import asyncio
 import re
 from dataclasses import asdict
 from typing import Self
+from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 from sqlalchemy.dialects.postgresql import insert
@@ -42,6 +43,7 @@ class InferenceSettings:
         self.settings = settings
         self.gateway = gateway
         self.session_keys: dict[str, str] = {}
+        self.session_bindings: dict[str, UUID] = {}
         self.environment_keys = {
             name: getattr(settings, spec.credential_env.lower(), SecretStr("")).get_secret_value()
             for name, spec in gateway.definitions.items()
@@ -196,7 +198,10 @@ class InferenceSettings:
             self.provider, self.models, self.endpoint = provider, models, endpoint
             if draft.clear_session_key:
                 self.session_keys.pop(provider, None)
+                self.session_bindings.pop(provider, None)
             if draft.api_key is not None:
+                if self.session_keys.get(provider) != selection.api_key:
+                    self.session_bindings[provider] = uuid4()
                 self.session_keys[provider] = selection.api_key
             if (
                 old_key != selection.api_key

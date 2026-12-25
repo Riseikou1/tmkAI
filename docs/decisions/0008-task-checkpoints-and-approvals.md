@@ -1,0 +1,11 @@
+# ADR 0008 — Workflow checkpoints and local approvals
+
+**Status:** Accepted for M3.
+
+A planner proposes a JSON plan through the inference gateway. The same declarative contract accepts deterministic plans over the API. The validator checks static tools and arguments, plan and request limits, dependencies, output references, permission classification, and the requirement that a final assembly step depend on every step. Step identifiers and ordering are canonicalized in the stored version 1 plan. At execution, bindings resolve from completed checkpoints and the tool registry validates the concrete arguments again. Plan descriptions and completion criteria describe the proposed workflow. A successful terminal result is assembled from actual output checkpoints.
+
+Record the validated input, dependencies, attempt number, result, latency, normalized error and available usage per step. An interrupted attempt retains its recorded input and unknown measurements stay null. Recovery finds steps without a committed checkpoint. Backoff, retry limits and active execution time survive a restart. A manual retry creates a linked successor with new budgets and reuses successful step outputs, including any completed local mutation. The failed task and its history stay immutable.
+
+Chat uses the read-only policy. Durable tasks can invoke the scoped note mutation after a user decision recorded in PostgreSQL. The approval binds the task owner, task, step, plan version, tool, and canonical validated arguments. Before execution, the worker checks every binding under the task lock. A changed action invalidates an earlier approval. Rejection ends the task. An approved action is consumed in the same transaction as note insertion and step completion. The approval UUID doubles as the note's unique effect key. Transaction rollback leaves the approval available for a safe retry. An action without the known transactional receipt design must enter reconciliation if interrupted with an unknown outcome.
+
+Read-only and local note operations are the supported effects. External mutations and high-impact operations are outside the registered permissions. With the fixed local profile, the approval is a local interaction gate. Public identity, remote delegation, and external effects require additional design.
