@@ -3,6 +3,7 @@
 import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { api, Conversation, Detail, Settings, Tool } from "./api";
 import { ExecutionDetails, InferencePanel } from "./inference";
+import { Task, TaskView, TaskWorkspace } from "./tasks";
 
 const suggestions = [
   { icon: "◷", title: "Current time", prompt: "What time is it?" },
@@ -40,6 +41,15 @@ export default function Workspace() {
   const [error, setError] = useState("");
   const [showSettings, setShowSettings] = useState(false);
   const [sidebar, setSidebar] = useState(false);
+  const [view, setView] = useState<TaskView | "chat">("chat");
+  const [selectedTask, setSelectedTask] = useState<string | null>(null);
+  const [submittingTask, setSubmittingTask] = useState(false);
+  const taskSubmission = useRef<{ objective: string; conversation: string | null; key: string } | null>(null);
+  useEffect(() => {
+    const previous = localStorage.getItem("tmkai-view");
+    if (previous === "tasks" || previous === "approvals") setView(previous);
+    setSelectedTask(localStorage.getItem("tmkai-task"));
+  }, []);
   const active = useRef<string | null>(null);
   const detailRequest = useRef(0);
   const end = useRef<HTMLDivElement>(null);
@@ -99,7 +109,41 @@ export default function Workspace() {
 
   useEffect(() => { end.current?.scrollIntoView({ block: "end" }); }, [detail?.messages.length, pending]);
 
+  function changeView(next: TaskView | "chat") {
+    setView(next); setSidebar(false);
+    localStorage.setItem("tmkai-view", next);
+  }
+
+  function chooseTask(id: string | null) {
+    setSelectedTask(id);
+    if (id) localStorage.setItem("tmkai-task", id);
+    else localStorage.removeItem("tmkai-task");
+  }
+
+  function openTask(id: string) {
+    chooseTask(id); changeView("tasks");
+  }
+
+  async function submitTask() {
+    const objective = draft.trim();
+    if (!objective || submittingTask || !settings) return;
+    const previous = taskSubmission.current;
+    if (previous?.objective !== objective || previous.conversation !== selected) {
+      taskSubmission.current = { objective, conversation: selected, key: crypto.randomUUID() };
+    }
+    setSubmittingTask(true); setError("");
+    try {
+      const task = await api<Task>("/tasks", { objective, conversation_id: selected }, taskSubmission.current?.key);
+      taskSubmission.current = null;
+      setDraft(current => current.trim() === objective ? "" : current);
+      openTask(task.id);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not submit the task.");
+    } finally { setSubmittingTask(false); }
+  }
+
   function choose(id: string) {
+    changeView("chat");
     if (id !== active.current) { active.current = id; setDetail(null); setSelected(id); }
     localStorage.setItem("tmkai-conversation", id);
     setSidebar(false); setError("");
@@ -144,11 +188,15 @@ export default function Workspace() {
     <aside className={"sidebar " + (sidebar ? "open" : "")}>
       <div className="brand"><span className="brand-mark">t<span>·</span></span><span>tmk<span className="brand-ai">AI</span></span></div>
       <button className="new-chat" disabled={pending || creating || loading || !settings} onClick={newConversation}><span>＋</span> New conversation</button>
+      <nav className="workspace-nav" aria-label="Workspace">
+        <button className={`history-item ${view === "tasks" ? "selected" : ""}`} aria-current={view === "tasks" ? "page" : undefined} onClick={() => changeView("tasks")}>Tasks</button>
+        <button className={`history-item ${view === "approvals" ? "selected" : ""}`} aria-current={view === "approvals" ? "page" : undefined} onClick={() => changeView("approvals")}>Approval inbox</button>
+      </nav>
       <div className="sidebar-title">CONVERSATIONS</div>
       <nav aria-label="Conversation history" className="history">
         {loading ? <p className="history-empty">Loading conversations…</p> : list.length ? list.map(item =>
-          <button key={item.id} className={"history-item " + (item.id === selected ? "selected" : "")}
-            disabled={pending} onClick={() => choose(item.id)} aria-current={item.id === selected ? "page" : undefined}>
+          <button key={item.id} className={"history-item " + (view === "chat" && item.id === selected ? "selected" : "")}
+            disabled={pending} onClick={() => choose(item.id)} aria-current={view === "chat" && item.id === selected ? "page" : undefined}>
             <span className="chat-icon">◫</span><span className="truncate">{item.title}</span></button>
         ) : <p className="history-empty">Your conversations will appear here.</p>}
       </nav>
@@ -156,12 +204,12 @@ export default function Workspace() {
         <button className="settings-button" aria-expanded={showSettings} onClick={() => { setShowSettings(!showSettings); setSidebar(false); }}>
           <span className="settings-icon">⚙</span><span><strong>Inference settings</strong><small>{settings ? settings.model : "Unavailable"}</small></span><span className="chevron">›</span>
         </button>
-        <div className="profile"><span className="avatar">L</span><div><strong>Local workspace</strong><small>Single user · M2</small></div></div>
+        <div className="profile"><span className="avatar">L</span><div><strong>Local workspace</strong><small>Single user · M3</small></div></div>
       </div>
     </aside>
     <main className="main">
       <header className="topbar">
-        <div className="topbar-title"><button className="mobile-toggle" aria-label="Open sidebar" onClick={() => setSidebar(true)}>☰</button><span>{detail?.conversation.title || "Assistant"}</span></div>
+        <div className="topbar-title"><button className="mobile-toggle" aria-label="Open sidebar" onClick={() => setSidebar(true)}>☰</button><span>{view === "chat" ? detail?.conversation.title || "Assistant" : "Agent workstation"}</span></div>
         <button className="provider-pill" onClick={() => setShowSettings(!showSettings)} aria-expanded={showSettings}>
           <span className={"dot " + (settings?.connection.status === "ready" ? "connected" : "")} />
           {activeProvider?.label ?? "API unavailable"}<span>⌄</span>
@@ -170,6 +218,8 @@ export default function Workspace() {
       {showSettings && (settings
         ? <InferencePanel settings={settings} onChange={setSettings} onClose={() => setShowSettings(false)} />
         : <section className="settings-panel" aria-label="Inference settings"><p>Connect the API to view inference settings.</p></section>)}
+      {view !== "chat" ? <TaskWorkspace view={view} selected={selectedTask} choose={chooseTask}
+        openTask={openTask} openApprovals={() => changeView("approvals")} ready={!!settings} model={settings?.model} /> : <>
       <div className="conversation-scroll">
         {error && <div className="error-banner" role="alert"><span>{error}</span><button onClick={() => { if (!settings) void initialize(); else if (selected) void refreshDetail(selected).then(() => setError("")).catch(() => {}); else setError(""); }}>{settings ? "Refresh" : "Retry"}</button></div>}
         {loading || detailLoading ? <div className="loading-state" role="status"><span className="spinner" /> Loading workspace…</div> : empty ? <section className="empty-state">
@@ -203,13 +253,15 @@ export default function Workspace() {
             onChange={event => setDraft(event.target.value)} onKeyDown={event => {
               if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); }
             }} disabled={loading || !settings} />
-          <div className="composer-bottom"><span><span className="dot connected" /> {busy ? "Working…" : "Local workspace"}</span><button type="submit" aria-label="Send message" disabled={!draft.trim() || busy || loading || !settings || missingKey}>↑</button></div>
+          <div className="composer-bottom"><span><span className="dot connected" /> {busy ? "Working…" : "Local workspace"}</span><div className="chat-submit"><button className="chat-task-submit" type="button"
+            disabled={!draft.trim() || submittingTask || !settings} onClick={submitTask}>{submittingTask ? "Submitting…" : "Run as task"}</button><button type="submit" aria-label="Send message" disabled={!draft.trim() || busy || loading || !settings || missingKey}>↑</button></div></div>
         </form>
         <div className="composer-note">{missingKey ? <button onClick={() => setShowSettings(true)}>Set an API key to send messages</button> :
           activeProvider?.mode === "mock" ? "Mock mode · No external API calls" :
           activeProvider?.mode === "local" ? "Local inference · Ollama" :
           activeProvider?.mode === "cloud" ? `Cloud BYOK · ${activeProvider.label}` : "Local workspace"}</div>
       </footer>
+      </>}
     </main>
   </div>;
 }
