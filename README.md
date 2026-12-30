@@ -1,8 +1,8 @@
 # tmkAI
 
-A self-hostable personal intelligence system built around persistent context, model-independent inference, delegated tools and verifiable execution. The goal is a proactive operating layer across a person's digital life.
+A self-hostable platform for reliable, provider-independent agent execution. A personal assistant serves as the reference application for durable workflows, recovery, observability and objective verification.
 
-**Current release: Milestone 3 durable tasks.** The local workstation supports persistent conversations, five inference providers, a PostgreSQL-backed task worker, and approval-gated note creation. Default mock mode runs without API keys, external inference, or a GPU.
+**Current release · Milestone 4.** The local workstation supports persistent conversations, five inference providers, a PostgreSQL-backed task worker, approval-gated note creation, and persisted execution traces. The offline benchmark and replay tools run on a CPU with deterministic mock inference.
 
 > Local development only. The application has no authentication and uses a fixed local profile. Keep services bound to localhost. Do not expose this setup to the public internet.
 
@@ -72,6 +72,32 @@ The worker reads local notes and records a summary. In **Approval inbox**, inspe
 Use **Tasks** to find work by status or objective, and pause, resume or cancel eligible tasks. A transient failure eligible for manual retry opens a linked task that reuses completed checkpoints. Task submissions pin the existing provider, model and endpoint. If a task using a session key becomes blocked after restart, restore that key in **Inference settings** and then explicitly **Resume** the task. Cloud tasks send their objective and relevant workflow inputs to the selected provider and may incur usage charges, including eligible replay after an interruption.
 
 `POST /api/tasks` returns HTTP 202 with a task ID and a `Location` header. Supply an `Idempotency-Key` to safely repeat the same submission. The endpoint also accepts explicitly supplied plans for deterministic workflows. See the [API documentation](http://127.0.0.1:8000/docs), [architecture](docs/ARCHITECTURE.md) and [M3 verification](docs/milestones/M03.md).
+
+## Inspect traces and run evaluations
+
+Open **Observability** to inspect chat and workflow executions, including model and tool attempts, permissions, approvals, committed checkpoints, and recovery events. Evaluation reports appear after a developer publishes them with the evaluation CLI.
+
+Use a dedicated PostgreSQL test database and run the following commands from the repository root.
+
+```bash
+export PYTHONPATH=apps/api:packages/core
+export EVALUATION_DATABASE_URL=postgresql+psycopg://tmkai:tmkai@127.0.0.1:5432/tmkai_test
+uv run python -m tmk_api.evaluation run --json /tmp/baseline.json
+uv run python -m tmk_api.evaluation run --case missing-dependency --record-dir /tmp/tmkai-fixtures
+uv run python -m tmk_api.evaluation replay /tmp/tmkai-fixtures/missing-dependency.json
+uv run python -m tmk_api.evaluation compare /tmp/baseline.json /tmp/candidate.json
+```
+
+Use `--publish` with a run or replay to save the report to the migrated application database selected by `DATABASE_URL`. Each case runs in a temporary schema of the evaluation database. The application database receives only the report when publishing is requested.
+
+The CLI supports explicit real-provider evaluation of a smaller synthetic cohort. The `--allow-live` flag enables those inference requests. Use `--live-cohort` to run the same cases with mock inference for comparison.
+
+```bash
+uv run python -m tmk_api.evaluation run --live-cohort --json /tmp/mock-cohort.json
+uv run python -m tmk_api.evaluation run --provider openai --allow-live --json /tmp/live.json
+```
+
+Other live provider IDs are `anthropic`, `gemini`, and `ollama`. Credentials come from the usual server environment variables. Ollama uses the configured installed model and endpoint. Cloud runs may incur charges. See [Milestone 4](docs/milestones/M04.md) for pricing configuration, comparison thresholds, and the measured baseline.
 
 ## Configure inference
 
@@ -164,6 +190,7 @@ Python dependencies and transitive versions are locked in `uv.lock`. The web app
 
 - [Architecture](docs/ARCHITECTURE.md)
 - [Roadmap](docs/ROADMAP.md)
+- [Milestone 4 implementation and benchmark results](docs/milestones/M04.md)
 - [Milestone 3 implementation and verification](docs/milestones/M03.md)
 - [Milestone 2 implementation and verification](docs/milestones/M02.md)
 - [Milestone 1 implementation and verification](docs/milestones/M01.md)

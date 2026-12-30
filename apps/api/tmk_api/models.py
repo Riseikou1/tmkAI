@@ -1,4 +1,5 @@
 from datetime import datetime
+from decimal import Decimal
 from uuid import UUID, uuid4
 
 from sqlalchemy import (
@@ -99,6 +100,8 @@ class ToolExecution(Record, Base):
     owner_id: Mapped[UUID] = mapped_column(ForeignKey("users.id"), index=True)
     run_id: Mapped[UUID]
     sequence: Mapped[int] = mapped_column(Integer)
+    model_step: Mapped[int | None]
+    latency_ms: Mapped[int | None]
     call_id: Mapped[str] = mapped_column(Text)
     name: Mapped[str] = mapped_column(Text)
     arguments: Mapped[str] = mapped_column(Text)
@@ -120,6 +123,7 @@ class ModelUsage(Record, Base):
     owner_id: Mapped[UUID] = mapped_column(ForeignKey("users.id"), index=True)
     run_id: Mapped[UUID]
     step: Mapped[int]
+    estimated_cost_usd: Mapped[Decimal | None]
     input_tokens: Mapped[int | None]
     output_tokens: Mapped[int | None]
     latency_ms: Mapped[int | None]
@@ -154,3 +158,9 @@ class Note(Record, Base):
     owner_id: Mapped[UUID] = mapped_column(ForeignKey("users.id"), index=True)
     title: Mapped[str] = mapped_column(String(200))
     body: Mapped[str] = mapped_column(Text)
+
+
+class EvaluationReport(Record, Base):
+    __tablename__ = "evaluation_reports"
+    owner_id: Mapped[UUID] = mapped_column(ForeignKey("users.id"), index=True)
+    report: Mapped[dict] = mapped_column(JSON)

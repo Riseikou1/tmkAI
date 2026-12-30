@@ -3,7 +3,10 @@
 import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { api, Conversation, Detail, Settings, Tool } from "./api";
 import { ExecutionDetails, InferencePanel } from "./inference";
+import { Observability } from "./observability";
 import { Task, TaskView, TaskWorkspace } from "./tasks";
+
+type WorkspaceView = TaskView | "chat" | "observability";
 
 const suggestions = [
   { icon: "◷", title: "Current time", prompt: "What time is it?" },
@@ -41,13 +44,13 @@ export default function Workspace() {
   const [error, setError] = useState("");
   const [showSettings, setShowSettings] = useState(false);
   const [sidebar, setSidebar] = useState(false);
-  const [view, setView] = useState<TaskView | "chat">("chat");
+  const [view, setView] = useState<WorkspaceView>("chat");
   const [selectedTask, setSelectedTask] = useState<string | null>(null);
   const [submittingTask, setSubmittingTask] = useState(false);
   const taskSubmission = useRef<{ objective: string; conversation: string | null; key: string } | null>(null);
   useEffect(() => {
     const previous = localStorage.getItem("tmkai-view");
-    if (previous === "tasks" || previous === "approvals") setView(previous);
+    if (previous === "tasks" || previous === "approvals" || previous === "observability") setView(previous);
     setSelectedTask(localStorage.getItem("tmkai-task"));
   }, []);
   const active = useRef<string | null>(null);
@@ -109,7 +112,7 @@ export default function Workspace() {
 
   useEffect(() => { end.current?.scrollIntoView({ block: "end" }); }, [detail?.messages.length, pending]);
 
-  function changeView(next: TaskView | "chat") {
+  function changeView(next: WorkspaceView) {
     setView(next); setSidebar(false);
     localStorage.setItem("tmkai-view", next);
   }
@@ -191,6 +194,7 @@ export default function Workspace() {
       <nav className="workspace-nav" aria-label="Workspace">
         <button className={`history-item ${view === "tasks" ? "selected" : ""}`} aria-current={view === "tasks" ? "page" : undefined} onClick={() => changeView("tasks")}>Tasks</button>
         <button className={`history-item ${view === "approvals" ? "selected" : ""}`} aria-current={view === "approvals" ? "page" : undefined} onClick={() => changeView("approvals")}>Approval inbox</button>
+        <button className={`history-item ${view === "observability" ? "selected" : ""}`} aria-current={view === "observability" ? "page" : undefined} onClick={() => changeView("observability")}>Observability</button>
       </nav>
       <div className="sidebar-title">CONVERSATIONS</div>
       <nav aria-label="Conversation history" className="history">
@@ -204,7 +208,7 @@ export default function Workspace() {
         <button className="settings-button" aria-expanded={showSettings} onClick={() => { setShowSettings(!showSettings); setSidebar(false); }}>
           <span className="settings-icon">⚙</span><span><strong>Inference settings</strong><small>{settings ? settings.model : "Unavailable"}</small></span><span className="chevron">›</span>
         </button>
-        <div className="profile"><span className="avatar">L</span><div><strong>Local workspace</strong><small>Single user · M3</small></div></div>
+        <div className="profile"><span className="avatar">L</span><div><strong>Local workspace</strong><small>Single user · M4</small></div></div>
       </div>
     </aside>
     <main className="main">
@@ -218,7 +222,7 @@ export default function Workspace() {
       {showSettings && (settings
         ? <InferencePanel settings={settings} onChange={setSettings} onClose={() => setShowSettings(false)} />
         : <section className="settings-panel" aria-label="Inference settings"><p>Connect the API to view inference settings.</p></section>)}
-      {view !== "chat" ? <TaskWorkspace view={view} selected={selectedTask} choose={chooseTask}
+      {view === "observability" ? <Observability /> : view !== "chat" ? <TaskWorkspace view={view} selected={selectedTask} choose={chooseTask}
         openTask={openTask} openApprovals={() => changeView("approvals")} ready={!!settings} model={settings?.model} /> : <>
       <div className="conversation-scroll">
         {error && <div className="error-banner" role="alert"><span>{error}</span><button onClick={() => { if (!settings) void initialize(); else if (selected) void refreshDetail(selected).then(() => setError("")).catch(() => {}); else setError(""); }}>{settings ? "Refresh" : "Retry"}</button></div>}

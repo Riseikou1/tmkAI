@@ -40,6 +40,7 @@ class Service:
         self.sessions = sessions
         self.inference = inference
         self.registry = default_registry()
+        self.permissions = LOCAL_PERMISSIONS
         self.owner = LOCAL_USER_ID
 
     async def initialize(self):
@@ -228,8 +229,13 @@ class Service:
             CoreMessage(role=m.role, content=redact.text(m.content)) for m in reversed(previous)
         ]
         history.append(CoreMessage(role="user", content=content))
-        observer = Audit(self.sessions, self.owner, run.id)
-        context = ToolContext(self.owner, LOCAL_PERMISSIONS, self.read_notes)
+        observer = Audit(
+            self.sessions,
+            self.owner,
+            run.id,
+            self.inference.settings.price(selection.provider, selection.model),
+        )
+        context = ToolContext(self.owner, self.permissions, self.read_notes)
         answer, error_code, error_message = None, None, None
         try:
             # A settings save may have committed while this run was being persisted.
@@ -330,12 +336,16 @@ class Service:
 
 
 class Audit:
-    def __init__(self, sessions, owner, run_id):
+    def __init__(self, sessions, owner, run_id, price):
         self.sessions = sessions
         self.owner = owner
         self.run_id = run_id
+        self.price = price
+        self.model_step = None
+        self.tool_start = None
 
     async def model_started(self, step: int):
+        self.model_step = step
         async with self.sessions.begin() as session:
             session.add(
                 ModelUsage(owner_id=self.owner, run_id=self.run_id, step=step, status="running")
@@ -361,6 +371,7 @@ class Audit:
                     input_tokens=usage.input_tokens if usage else None,
                     output_tokens=usage.output_tokens if usage else None,
                     latency_ms=latency_ms,
+                    estimated_cost_usd=self.price.estimate(usage) if self.price else None,
                     error_code=error_code,
                     finished_at=datetime.now(UTC),
                 )
@@ -373,6 +384,7 @@ class Audit:
                     owner_id=self.owner,
                     run_id=self.run_id,
                     sequence=sequence,
+                    model_step=self.model_step,
                     call_id=call.id,
                     name=call.name,
                     arguments=call.arguments,
@@ -380,7 +392,10 @@ class Audit:
                 )
             )
 
+        self.tool_start = perf_counter()
+
     async def tool_finished(self, sequence: int, result: ToolResult):
+        latency = elapsed_ms(self.tool_start)
         rejected = result.data.get("error") in (
             "unknown_tool",
             "permission_denied",
@@ -397,6 +412,7 @@ class Audit:
                 .values(
                     status="completed" if result.ok else "rejected" if rejected else "failed",
                     result=result.data,
+                    latency_ms=latency,
                     finished_at=datetime.now(UTC),
                 )
             )

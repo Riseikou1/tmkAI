@@ -1,6 +1,7 @@
 """Propose plans through the shared inference contract and validate before use."""
 
 import json
+from hashlib import sha256
 from typing import Any
 
 from tmk_core.inference import Message, Provider, Usage
@@ -16,6 +17,45 @@ from tmk_core.workflow import (
     validate_plan,
 )
 from tmk_core.workflow_fixtures import PLAN_REQUEST, STEP_REQUEST
+
+PLANNER_PROMPT_VERSION = "2"
+CORRECTIONS = {
+    "invalid_plan": "Return a JSON object matching the schema. Preserve the exact objective, "
+    "use unique step IDs and finish with one assembly covering every step.",
+    "invalid_output": "Match the supplied JSON schema exactly, including required fields "
+    "and types.",
+    "invalid_response": "Return one complete JSON plan with no tool calls or surrounding text.",
+    "incomplete_response": "Return a shorter, complete JSON plan with no surrounding text.",
+    "missing_dependency": "Declare each dependency as the ID of an existing step.",
+    "cyclic_dependency": "Remove dependency cycles and self-dependencies.",
+    "invalid_reference": "Bind unique target fields from declared dependencies and use "
+    "source fields with compatible types.",
+    "unknown_tool": "Use only the exact tool names shown in Allowed tools.",
+    "invalid_arguments": "Match the registered input schema. Encode literals as a JSON "
+    "object string and provide dynamic values through bindings.",
+}
+
+
+def proposal_digest(raw, redactor: Redactor) -> str | None:
+    if redactor.data(raw) != raw:
+        return None
+    # Normalize object ordering and embedded argument JSON before comparing proposals.
+    canonical = raw
+    if isinstance(raw, dict) and isinstance(raw.get("steps"), list):
+        steps = []
+        for step in raw["steps"]:
+            if isinstance(step, dict) and isinstance(step.get("arguments_json"), str):
+                try:
+                    arguments = decode_object(step["arguments_json"], 16_384)
+                except WorkflowError:
+                    pass
+                else:
+                    if redactor.data(arguments) != arguments:
+                        return None
+                    step = {**step, "arguments_json": arguments}
+            steps.append(step)
+        canonical = {**raw, "steps": steps}
+    return sha256(json.dumps(canonical, sort_keys=True, ensure_ascii=True).encode()).hexdigest()
 
 
 # Providers support different constraint keywords. The wire schema describes the
@@ -33,7 +73,11 @@ def _wire_schema(node):
 
 
 async def propose(
-    provider: Provider, objective: str, registry: Registry, context: ToolContext
+    provider: Provider,
+    objective: str,
+    registry: Registry,
+    context: ToolContext,
+    correction: str | None = None,
 ) -> tuple[Any, Usage | None]:
     allowed = [
         {
@@ -60,6 +104,8 @@ async def propose(
         f"Workflow schema: {json.dumps(Plan.model_json_schema())}\n"
         f"Allowed tools: {json.dumps(allowed)}"
     )
+    if correction in CORRECTIONS:
+        instruction += f"\nRevise the previous proposal ({correction}). {CORRECTIONS[correction]}"
     response = await provider.complete(
         [
             Message(role="system", content=instruction),
@@ -78,14 +124,15 @@ async def propose(
             else decode_object(response.message.content, MAX_PLAN_BYTES)
         )
     except WorkflowError as exc:
-        raise ResponseError(exc.code, response.usage) from None
+        raise ResponseError(exc.code, response.usage, response.message.content) from None
     return raw, response.usage
 
 
 class ResponseError(WorkflowError):
-    def __init__(self, code, usage):
+    def __init__(self, code, usage, candidate=None):
         super().__init__(code)
         self.usage = usage
+        self.candidate = candidate
 
 
 def _check_response(response):

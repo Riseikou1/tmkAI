@@ -2,7 +2,7 @@
 
 ## Intent and boundary
 
-tmkAI aims to become a self-hostable personal intelligence platform with persistent context, an orchestrator, predictable workflows, agentic planning, integrations, and proactive responsibilities. The modular monolith uses a bounded agent harness and a shared inference gateway. Chat and durable workflows share the same tool registry implementation. Durable workflows add a local approval gate for note creation.
+tmkAI is a self-hostable platform for reliable agent execution. The personal assistant provides the reference application for provider-independent inference, durable workflows, recovery and objective verification. The modular monolith uses a bounded agent harness and a shared inference gateway. Chat and durable workflows share the same tool registry implementation. Durable workflows add a local approval gate for note creation.
 
 ## Components
 
@@ -138,6 +138,18 @@ The task registry adds `search_notes` and `get_note`, both owner-scoped read ope
 Task telemetry includes persisted queue wait per claim, planning and step latency, model/tool attempts, token counts where reported, retry scheduling, approval waiting time, worker recovery and error categories. The API exposes timestamps for wall-clock lifecycle duration and the task’s active budget used. For abandoned work, budget accounting charges the time from claim through lease expiry. That interval is distinct from measured step latency. A crash leaves unmeasured request latency and usage unknown. The workstation polls the API and renders persisted state, including actual completed step counts.
 
 See [ADR 0007](decisions/0007-postgresql-task-queue.md), [ADR 0008](decisions/0008-task-checkpoints-and-approvals.md), and [ADR 0009](decisions/0009-task-credential-recovery.md) for delivery limits, approvals and credential resolution.
+
+## Unified traces and evaluation
+
+The version 1 trace contract projects chat audit rows and durable task attempts and events into the same owner-scoped timeline. Run IDs are also stable trace IDs. Model requests, tools and permission decisions have parent links. Task events include plan correction, approval decisions, retries, worker recovery and committed checkpoints. The trace reader uses one PostgreSQL repeatable-read snapshot for each detailed projection. The existing transactions remain the source for execution, effects and audit state.
+
+Cost estimates use an explicit per-provider and per-model USD rate and are written with the attempt. Both token counts must be present. Missing historical measurements carry null values. For durable work, request timing starts after gateway preparation and includes local response parsing. Workflow wall time includes queue and approval waits. The task budget continues to account for active execution separately.
+
+The planner stores the normalized validation category and a digest of a bounded, sanitized proposal. Its next claim can add fixed, actionable feedback to the system instructions. The same registry, validation rules, permissions and budgets govern the revised plan. The attempt remains visible when a lease is lost. Validation, correction and recovery use the existing fenced queue and checkpoint transactions.
+
+The evaluation CLI drives the real API and worker against synthetic state in temporary PostgreSQL schemas. Deterministic checks cover outputs, tool arguments, permission responses, state changes, approval receipts, replay decisions and preserved checkpoints. Replay substitutes ordered model responses and successful read-only tool results at their boundaries. It checks request fingerprints and deterministic decisions while using fresh synthetic approvals for isolated database-local effects. The normal API has no endpoint to load fixtures or enable faults.
+
+Published reports are owner-scoped PostgreSQL records. The comparison service checks case cohort and fixture fingerprints and reports unavailable measurements as null. The workstation reads both persisted execution traces and evaluation reports.
 
 ## Security boundary
 

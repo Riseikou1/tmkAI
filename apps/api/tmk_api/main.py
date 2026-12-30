@@ -17,7 +17,9 @@ from tmk_core.workflow import WorkflowError
 
 from tmk_api.config import Settings
 from tmk_api.db import LOCAL_USER_ID, database, ready
+from tmk_api.evaluation.routes import evaluation_routes
 from tmk_api.inference_settings import InferenceSettings, PreferenceInput
+from tmk_api.observability import trace_routes
 from tmk_api.service import ConversationBusy, MissingConversation, Service
 from tmk_api.tasks.credentials import TaskCredentials
 from tmk_api.tasks.execution import Executor
@@ -123,7 +125,13 @@ class Detail(BaseModel):
     runs: list[RunView]
 
 
-def create_app(settings: Settings | None = None, provider=None, *, gateway: Gateway | None = None):
+def create_app(
+    settings: Settings | None = None,
+    provider=None,
+    *,
+    gateway: Gateway | None = None,
+    evaluation=None,
+):
     settings = settings or Settings()
     if gateway is None:
         definitions = DEFAULT_PROVIDERS
@@ -137,8 +145,18 @@ def create_app(settings: Settings | None = None, provider=None, *, gateway: Gate
     engine, sessions = database(settings)
     service = Service(sessions, inference)
     task_store = TaskStore(sessions, settings.task_lease_seconds)
+    registry = workflow_registry()
+    if evaluation is not None:
+        service.registry = evaluation.registry(service.registry)
+        registry = evaluation.registry(registry)
+        service.permissions = service.permissions & evaluation.permissions
     executor = Executor(
-        task_store, TaskCredentials(inference), workflow_registry(), service.read_notes
+        task_store,
+        TaskCredentials(inference),
+        registry,
+        service.read_notes,
+        faults=evaluation.faults if evaluation is not None else None,
+        permissions=evaluation.permissions if evaluation is not None else None,
     )
     worker = Worker(task_store, executor, settings.task_workers, settings.task_poll_seconds)
     task_service = TaskService(executor, LOCAL_USER_ID)
@@ -189,6 +207,8 @@ def create_app(settings: Settings | None = None, provider=None, *, gateway: Gate
         return response
 
     app.include_router(routes(task_service))
+    app.include_router(trace_routes(sessions))
+    app.include_router(evaluation_routes(sessions))
 
     @app.exception_handler(TaskMissing)
     @app.exception_handler(TaskConflict)

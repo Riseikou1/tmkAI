@@ -2,6 +2,7 @@ from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from tmk_core.ollama import OLLAMA_ENDPOINT
 from tmk_core.runtime import Limits
+from tmk_core.tracing import Price
 
 
 class Settings(BaseSettings):
@@ -21,6 +22,11 @@ class Settings(BaseSettings):
     provider_timeout: float = Field(20, gt=0, le=120)
     ollama_timeout: float = Field(120, gt=0, le=600)
     ollama_execution_deadline: float = Field(240, gt=0, le=1200)
+
+    inference_prices: dict[str, dict[str, Price]] = Field(default_factory=dict)
+
+    def price(self, provider: str, model: str):
+        return self.inference_prices.get(provider, {}).get(model)
 
     task_workers: int = Field(2, ge=1, le=8)
     task_lease_seconds: float = Field(15, ge=1, le=120)

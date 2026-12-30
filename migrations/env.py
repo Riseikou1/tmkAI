@@ -4,7 +4,7 @@ from tmk_api.config import Settings
 from tmk_api.models import Base
 from tmk_api.tasks import models as task_models  # noqa: F401
 
-url = Settings().database_url.get_secret_value()
+url = context.config.attributes.get("database_url") or Settings().database_url.get_secret_value()
 
 
 def offline():

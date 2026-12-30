@@ -210,3 +210,45 @@ button:focus-visible, textarea:focus-visible, summary:focus-visible { outline:2p
   .task-columns.has-task-selection .task-list,.task-columns:not(.has-task-selection) .task-detail { display:none; }
   .task-back { display:inline-block; margin-bottom:14px; }
 }
+
+.observation-header,.observation-section-title,.observation-detail-title {
+  display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap;
+}
+.observation-header h1 { font-size:25px; font-weight:650; }
+.observation-nav { display:flex; gap:20px; margin:14px 0; border-bottom:1px solid var(--line); }
+.observation-nav button { color:var(--muted); padding:8px 2px; border-bottom:2px solid transparent; }
+.observation-nav button[aria-pressed="true"] { color:var(--text); border-bottom-color:var(--accent); }
+.observation-section-title { margin:8px 0 10px; }
+.observation-section-title h2,.observation-section-title h3 { font-size:14px; font-weight:700; }
+.observation-section-title label { color:var(--muted); display:flex; align-items:center; gap:6px; }
+.observation-detail-title h2 { font-size:17px; font-weight:650; overflow-wrap:anywhere; }
+.observation-detail-title p,.observation-row small { color:var(--muted); }
+.observation-row {
+  display:flex; justify-content:space-between; align-items:center; gap:8px; width:100%;
+  margin:6px 0; text-align:left; padding:10px; border:1px solid var(--line); border-radius:7px;
+}
+.observation-row:hover,.observation-row.selected { background:var(--bg); border-color:var(--accent); }
+.observation-row strong,.observation-row small { display:block; overflow-wrap:anywhere; }
+.observation-row small { margin-top:3px; }
+.observation-status { font-size:11px; color:var(--muted); }
+.observation-status.completed { color:#8fd9ad; }
+.observation-code,.observation-status.failed { color:#f5a990; }
+.observation-metrics { margin:12px 0; }
+.observation-metrics dd { font-variant-numeric:tabular-nums; }
+.observation-identifiers { padding:6px 0; border-bottom:1px solid var(--line); }
+.observation-timeline { border-left:1px solid var(--line); padding-left:10px; margin-left:2px; }
+.observation-timeline li { list-style:none; border-bottom:1px solid var(--line); padding:5px 0; }
+.observation-timeline li.observation-child { margin-left:12px; }
+.observation-timeline summary { display:flex; align-items:baseline; flex-wrap:wrap; gap:6px; }
+.observation-timeline summary::before { content:"›"; color:var(--muted); }
+.observation-timeline details[open] summary::before { content:"⌄"; }
+.observation-timeline time { margin-left:auto; color:var(--muted); font-size:11px; }
+.observation-span-kind { color:var(--muted); font-size:11px; }
+.observation-workspace select {
+  color:inherit; background:var(--bg); border:1px solid var(--line); padding:6px 8px; border-radius:6px;
+}
+.observation-baseline { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+.observation-baseline select { min-width:0; max-width:100%; }
+.observation-table { overflow:auto; margin:10px 0; font-variant-numeric:tabular-nums; }
+.observation-table table { width:100%; text-align:left; margin-top:6px; }
+.observation-table td,.observation-table th { padding:5px 8px; border-bottom:1px solid var(--line); }

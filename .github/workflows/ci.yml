@@ -34,6 +34,16 @@ jobs:
       - run: uv run ruff check .
       - run: uv run ruff format --check .
       - run: uv run pytest -m "not live"
+      - name: Run deterministic reliability benchmark
+        env:
+          PYTHONPATH: apps/api:packages/core
+        run: uv run python -m tmk_api.evaluation run --json /tmp/tmkai-reliability.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: reliability-benchmark
+          path: /tmp/tmkai-reliability.json
+          if-no-files-found: ignore
       - name: Audit locked Python dependencies
         run: |
           uv export --locked --quiet --no-emit-project --format requirements-txt -o /tmp/tmkai-requirements.txt
@@ -79,12 +89,14 @@ jobs:
           with urllib.request.urlopen("http://127.0.0.1:3000/", timeout=10) as response:
               assert response.status == 200
           cid = call("/api/conversations", {})["id"]
-          call(f"/api/conversations/{cid}/messages", {"content": "Calculate 24 * 7"})
+          run_id = call(f"/api/conversations/{cid}/messages", {"content": "Calculate 24 * 7"})["run_id"]
           detail = call(f"/api/conversations/{cid}")
           assert detail["messages"][-1]["content"] == "The result is 168.0."
           assert detail["runs"][0]["tools"][0]["result"]["value"] == 168
           assert detail["runs"][0]["model_calls"] == 2
           assert detail["runs"][0]["input_tokens"] is None
+          trace = call(f"/api/observability/runs/chat/{run_id}")
+          assert trace["version"] == 1 and trace["model_calls"] == 2 and trace["tool_calls"] == 1
           settings = call("/api/settings", {"provider": "ollama", "model": "qwen3.5:4b"})
           assert settings["provider"] == "ollama"
           Path("/tmp/tmkai-ci-conversation").write_text(cid)
@@ -159,6 +171,9 @@ jobs:
           assert done["task"]["completed_steps"] == 4
           assert done["task"]["result"]["result"]["id"] == approval["id"]
           assert sum(a["step_id"] == "save" for a in done["attempts"]) == 1
+          trace = call(f"/observability/runs/workflow/{task_id}")
+          assert trace["status"] == "completed"
+          assert any(span["name"] == "checkpoint_committed" for span in trace["spans"])
           PY
       - if: failure()
         run: docker compose logs

@@ -77,6 +77,7 @@ class AttemptView(View):
     input_tokens: int | None
     output_tokens: int | None
     error_code: str | None
+    validation_code: str | None
     inherited: bool
 
 

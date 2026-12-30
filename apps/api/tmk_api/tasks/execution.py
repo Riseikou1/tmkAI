@@ -12,12 +12,28 @@ from tmk_core.gateway import Selection
 from tmk_core.inference import ProviderError, ToolCall, Usage
 from tmk_core.runtime import elapsed_ms
 from tmk_core.tools import ApprovedAction, ToolContext
-from tmk_core.workflow import Budget, State, Step, WorkflowError, encode, resolved_inputs
+from tmk_core.workflow import (
+    MAX_PLAN_BYTES,
+    Budget,
+    State,
+    Step,
+    WorkflowError,
+    encode,
+    resolved_inputs,
+)
 
+from tmk_api.evaluation.faults import Faults, SimulatedInterruption
 from tmk_api.tasks.credentials import TaskCredentials
 from tmk_api.tasks.models import Approval, Attempt
 from tmk_api.tasks.notes import lookup_notes, write_note
-from tmk_api.tasks.planner import ResponseError, checked_plan, infer, propose
+from tmk_api.tasks.planner import (
+    CORRECTIONS,
+    ResponseError,
+    checked_plan,
+    infer,
+    proposal_digest,
+    propose,
+)
 from tmk_api.tasks.store import (
     Lease,
     LeaseLost,
@@ -42,6 +58,7 @@ PROVIDER_ERRORS = {
     "provider_failure",
     "unsupported",
     "invalid_response",
+    "invalid_output",
     "incomplete_response",
 }
 
@@ -58,6 +75,9 @@ class Work:
     timeout_code: str
     selection: Selection
     approval_id: UUID | None
+    planning_attempt: int
+    correction: str | None
+    previous_proposals: frozenset[str]
 
 
 @dataclass(frozen=True)
@@ -66,20 +86,35 @@ class Outcome:
     usage: Usage | None = None
     error: str | None = None
     latency: int | None = None
+    validation_code: str | None = None
+    digest: str | None = None
+    model_latency: int | None = None
 
 
 class Executor:
-    def __init__(self, store: TaskStore, credentials: TaskCredentials, registry, read_notes):
+    def __init__(
+        self,
+        store: TaskStore,
+        credentials: TaskCredentials,
+        registry,
+        read_notes,
+        *,
+        faults: Faults | None = None,
+        permissions: frozenset[str] | None = None,
+    ):
         self.store = store
         self.credentials = credentials
         self.inference = credentials.inference
         self.registry = registry
         self.read_notes = read_notes
+        self.faults = faults
+        allowed = frozenset({"time.read", "math.read", "notes.read", "notes.create"})
+        self.permissions = allowed if permissions is None else allowed & permissions
 
     def context(self, owner: UUID, approved: ApprovedAction | None = None):
         return ToolContext(
             owner,
-            frozenset({"time.read", "math.read", "notes.read", "notes.create"}),
+            self.permissions,
             self.read_notes,
             partial(lookup_notes, self.store.sessions),
             approved,
@@ -89,11 +124,21 @@ class Executor:
         try:
             work = await self.prepare(lease)
             if work is not None:
+                failure = self.faults and self.faults.take(
+                    work.step.id if work.step else "$plan", "worker_interrupted", "lease_expired"
+                )
+                if failure == "worker_interrupted":
+                    raise SimulatedInterruption
+                if failure == "lease_expired":
+                    async with self.store.sessions.begin() as session:
+                        task, now = await self.store.fence(session, lease)
+                        task.lease_until = now
+                    return
                 if work.approval_id is not None:
                     await self.local_mutation(work)
                 else:
                     await self.checkpoint(work, await self.run(work))
-        except LeaseLost:
+        except (LeaseLost, SimulatedInterruption):
             # A control request can fence this unit before the heartbeat observes it.
             await self.store.release(lease, "worker_interrupted")
 
@@ -161,6 +206,14 @@ class Executor:
             if budget_error:
                 transition(session, task, State.FAILED, now, error=budget_error)
                 return None
+            planning_history = [a for a in history if a.kind == "planning"]
+            correction = max(
+                (a for a in planning_history if a.validation_code in CORRECTIONS),
+                key=lambda a: a.number,
+                default=None,
+            )
+            if correction and kind == "planning":
+                inputs["correction"] = correction.validation_code
             if effect == "local_mutation":
                 approval = await self.approval(session, task, step, inputs, now)
                 if approval is None:
@@ -194,6 +247,9 @@ class Executor:
                 "task_timeout" if timeout == remaining else "step_timeout",
                 selection,
                 approval.id if approval else None,
+                number,
+                correction.validation_code if correction else None,
+                frozenset(a.proposal_digest for a in planning_history if a.proposal_digest),
             )
 
     @staticmethod
@@ -254,19 +310,32 @@ class Executor:
     async def run(self, work: Work) -> Outcome:
         started = perf_counter()
         usage = None
+        digest = None
+        model_started = model_latency = None
         redactor = self.inference.redactor(work.selection.api_key)
         try:
             async with asyncio.timeout(work.timeout):
                 if work.step is None or work.step.kind == "inference":
                     async with self.inference.gateway.lease(work.selection) as client:
                         provider = await self.inference.gateway.prepare(client, work.timeout)
+                        async with self.store.sessions.begin() as session:
+                            task, now = await self.store.fence(session, work.lease)
+                            attempt = await self.fenced_attempt(session, task, work)
+                            attempt.model_started_at = now
+                        model_started = perf_counter()
                         if work.step is None:
                             output, usage = await propose(
                                 provider,
                                 work.objective,
                                 self.registry,
                                 self.context(work.lease.owner_id),
+                                work.correction,
                             )
+                            model_latency = elapsed_ms(model_started)
+                            encode(output, MAX_PLAN_BYTES)
+                            digest = proposal_digest(output, redactor)
+                            if digest in work.previous_proposals:
+                                raise WorkflowError("repeated_invalid_plan")
                             output = checked_plan(
                                 output,
                                 work.objective,
@@ -274,25 +343,54 @@ class Executor:
                                 self.context(work.lease.owner_id),
                                 work.budget,
                                 redactor,
-                                planning_cost=1,
+                                planning_cost=work.planning_attempt,
                             ).model_dump(mode="json")
                         else:
                             output, usage = await infer(provider, work.inputs, redactor)
+                            model_latency = elapsed_ms(model_started)
                 elif work.step.kind == "tool":
                     output = await self.run_tool(work, self.context(work.lease.owner_id))
                 else:
                     output = work.inputs
                 output = redactor.data(output)
                 encode(output)
-        except ProviderError as exc:
+        except (ProviderError, WorkflowError, TimeoutError) as exc:
+            if model_latency is None and model_started is not None:
+                model_latency = elapsed_ms(model_started)
+            if work.step is None and isinstance(exc, ResponseError) and exc.candidate is not None:
+                candidate = exc.candidate.strip()
+                if len(candidate) <= MAX_PLAN_BYTES:
+                    digest = proposal_digest(candidate, redactor)
+            return self.failure(work, exc, started, usage, digest, model_latency)
+        return Outcome(output, usage, latency=elapsed_ms(started), model_latency=model_latency)
+
+    @staticmethod
+    def failure(work, exc, started, usage, digest, model_latency):
+        if isinstance(exc, ProviderError):
             code = exc.code if exc.code in PROVIDER_ERRORS else "provider_failure"
-            return Outcome(usage=exc.usage, error=code, latency=elapsed_ms(started))
-        except WorkflowError as exc:
+            return Outcome(
+                usage=exc.usage,
+                error=code,
+                latency=elapsed_ms(started),
+                validation_code=code if work.step is None and code in CORRECTIONS else None,
+                model_latency=model_latency,
+            )
+        if isinstance(exc, WorkflowError):
             usage = exc.usage if isinstance(exc, ResponseError) else usage
-            return Outcome(usage=usage, error=exc.code, latency=elapsed_ms(started))
-        except TimeoutError:
-            return Outcome(usage=usage, error=work.timeout_code, latency=elapsed_ms(started))
-        return Outcome(output, usage, latency=elapsed_ms(started))
+            return Outcome(
+                usage=usage,
+                error="repeated_invalid_plan" if digest in work.previous_proposals else exc.code,
+                latency=elapsed_ms(started),
+                validation_code=exc.code if work.step is None else None,
+                digest=digest,
+                model_latency=model_latency,
+            )
+        return Outcome(
+            usage=usage,
+            error=work.timeout_code,
+            latency=elapsed_ms(started),
+            model_latency=model_latency,
+        )
 
     async def run_tool(self, work: Work, context: ToolContext) -> dict:
         call = ToolCall(
@@ -300,6 +398,9 @@ class Executor:
             name=work.step.tool,
             arguments=encode(work.inputs, 16_384),
         )
+        code = self.faults and self.faults.take(work.step.id, "tool_failure", "tool_timeout")
+        if code:
+            raise WorkflowError(code)
         result = await self.registry.execute(call, context, work.timeout)
         if not result.ok:
             raise WorkflowError(result.data["error"])
@@ -348,6 +449,7 @@ class Executor:
                         )
                         output = await self.run_tool(work, context)
                         encode(output)
+                        self.interrupt_checkpoint(work)
             except (WorkflowError, TimeoutError) as exc:
                 error = exc.code if isinstance(exc, WorkflowError) else work.timeout_code
                 outcome = Outcome(error=error, latency=elapsed_ms(started))
@@ -366,10 +468,17 @@ class Executor:
                 raise LeaseLost
             self.apply(session, task, attempt, work, outcome, now)
 
+    def interrupt_checkpoint(self, work: Work):
+        if self.faults and self.faults.take(
+            work.step.id if work.step else "$plan", "checkpoint_interrupted"
+        ):
+            raise SimulatedInterruption
+
     async def checkpoint(self, work: Work, outcome: Outcome):
         async with self.store.sessions.begin() as session:
             task, now = await self.store.fence(session, work.lease)
             attempt = await self.fenced_attempt(session, task, work)
+            self.interrupt_checkpoint(work)
             self.apply(session, task, attempt, work, outcome, now)
 
     @staticmethod
@@ -379,8 +488,12 @@ class Executor:
             raise LeaseLost
         return attempt
 
-    @staticmethod
-    def apply(session, task, attempt, work, outcome, now):
+    def apply(self, session, task, attempt, work, outcome, now):
+        price = self.inference.settings.price(task.provider, task.model)
+        attempt.estimated_cost_usd = price.estimate(outcome.usage) if price else None
+        attempt.model_latency_ms = outcome.model_latency
+        attempt.validation_code = outcome.validation_code
+        attempt.proposal_digest = outcome.digest
         if outcome.error:
             error = outcome.error
             if work.timeout_code == "task_timeout" and error in {

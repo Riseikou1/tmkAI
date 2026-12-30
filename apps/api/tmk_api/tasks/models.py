@@ -1,6 +1,7 @@
 """PostgreSQL records for durable tasks and their append-only execution history."""
 
 from datetime import datetime
+from decimal import Decimal
 from uuid import UUID
 
 from sqlalchemy import (
@@ -127,6 +128,11 @@ class Attempt(Record, Base):
     input_tokens: Mapped[int | None]
     output_tokens: Mapped[int | None]
     error_code: Mapped[str | None] = mapped_column(String(50))
+    model_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    model_latency_ms: Mapped[int | None]
+    estimated_cost_usd: Mapped[Decimal | None]
+    validation_code: Mapped[str | None] = mapped_column(String(50))
+    proposal_digest: Mapped[str | None] = mapped_column(String(64))
     inherited: Mapped[bool]
     __table_args__ = (
         ForeignKeyConstraint(

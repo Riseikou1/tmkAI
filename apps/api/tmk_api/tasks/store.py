@@ -9,6 +9,7 @@ from sqlalchemy import func, select
 from tmk_core.workflow import ACTIVE, CLAIMABLE, TERMINAL, TRANSITIONS, Budget, State
 
 from tmk_api.tasks.models import Approval, Attempt, Event, Task
+from tmk_api.tasks.planner import CORRECTIONS
 
 TRANSIENT = frozenset(
     {
@@ -204,17 +205,19 @@ def failed_attempt(
         return
     policy = Budget.model_validate(task.policy)
     limit = policy.max_planning_attempts if attempt.kind == "planning" else policy.max_step_attempts
-    # A malformed response can be regenerated while planning, using the same pinned configuration.
-    retry = code in TRANSIENT or (
-        attempt.kind == "planning" and code in {"invalid_plan", "invalid_response"}
-    )
+    correction = attempt.kind == "planning" and code in CORRECTIONS
+    retry = code in TRANSIENT or correction
     within_budget = (
         task.active_ms + milliseconds(min(now, task.lease_until) - task.claimed_at)
         < policy.active_seconds * 1000
     )
     if retry and not within_budget:
         transition(session, task, State.FAILED, now, error="task_timeout")
-    elif retry and attempt.number < limit:
+    elif (
+        retry
+        and attempt.number < limit
+        and (attempt.kind != "planning" or attempt.number < policy.max_model_requests)
+    ):
         delay = retry_delay(policy, attempt.number)
         event(
             session,
@@ -225,6 +228,15 @@ def failed_attempt(
             delay_ms=round(delay * 1000),
             error_code=code,
         )
+        if correction:
+            event(
+                session,
+                task,
+                "plan_correction_scheduled",
+                step_id=attempt.step_id,
+                attempt=attempt.number,
+                error_code=code,
+            )
         transition(session, task, waiting_state(task), now, delay=delay)
     else:
         task.retryable = code in TRANSIENT
